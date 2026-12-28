@@ -11,6 +11,14 @@ use crate::lsptestutil::{
 
 const CONFIG: &str = r#"{"compilerOptions":{"noLib":true,"jsx":"preserve","strict":true}}"#;
 
+const INITIALIZE_PARAMS: &str = r#"{
+    "processId": null,
+    "rootUri": "file:///p",
+    "capabilities": {
+        "workspace": { "workspaceEdit": { "documentChanges": true, "resourceOperations": ["create"] } }
+    }
+}"#;
+
 pub struct Project {
     client: Arc<LSPClient>,
     close: CloseClient,
@@ -45,7 +53,10 @@ impl Project {
     /// Opens the file with the markers.
     pub fn new(files: &[(&str, &str)]) -> Project {
         let mut opened = None;
-        let mut project_files = vec![("/p/tsconfig.json".to_string(), CONFIG.to_string())];
+        let mut project_files = Vec::new();
+        if !files.iter().any(|(name, _)| *name == "tsconfig.json") {
+            project_files.push(("/p/tsconfig.json".to_string(), CONFIG.to_string()));
+        }
         for (name, content) in files {
             let mut text = (*content).to_string();
             let mut take = |marker: &str| {
@@ -70,12 +81,10 @@ impl Project {
         let (client, close) = new_lsp_client(options, Some(acknowledge_registrations()));
         let (response, _) = client.send_request(
             lsproto::INITIALIZE_INFO,
-            lsproto::InitializeParams {
-                root_uri: lsproto::DocumentUriOrNull {
-                    document_uri: Some(DocumentUri::from("file:///p")),
-                },
-                ..Default::default()
-            },
+            lsproto::InitializeParams::from_json(
+                &tsrs_core::json::unmarshal(INITIALIZE_PARAMS).expect("the parameters are JSON"),
+            )
+            .expect("the parameters are valid"),
         );
         assert!(response.error.is_none(), "initialize failed");
         client.send_notification(lsproto::INITIALIZED_INFO, lsproto::InitializedParams::default());
@@ -188,18 +197,35 @@ impl Project {
         shown
     }
 
-    /// The files an edit changes, with their new text.
+    /// The files an edit changes or creates, with their new text.
     pub fn apply(&self, edit: lsproto::WorkspaceEdit) -> Vec<(String, String)> {
-        let mut result = Vec::new();
+        let mut changes: Vec<(String, Vec<lsproto::TextEdit>)> = Vec::new();
         for (uri, edits) in edit.changes.unwrap_or_default() {
-            let path = uri.file_name();
-            let mut text = self.text(&path).to_string();
+            changes.push((uri.file_name(), edits));
+        }
+        let mut created = Vec::new();
+        for change in edit.document_changes.unwrap_or_default() {
+            if let Some(create) = change.create_file {
+                created.push(create.uri.file_name());
+            }
+            if let Some(change) = change.text_document_edit {
+                let edits = change.edits.into_iter().map(|edit| edit.text_edit.unwrap()).collect();
+                changes.push((change.text_document.uri.file_name(), edits));
+            }
+        }
+        let mut result = Vec::new();
+        for (path, edits) in changes {
+            let mut text =
+                if created.contains(&path) { String::new() } else { self.text(&path).to_string() };
             let mut edits: Vec<(usize, usize, String)> = edits
                 .into_iter()
                 .map(|e| (offset(&text, e.range.start), offset(&text, e.range.end), e.new_text))
                 .collect();
             // Stable: an insertion precedes a replacement at the same place.
             edits.sort_by_key(|&(start, end, _)| (start, end));
+            for pair in edits.windows(2) {
+                assert!(pair[0].1 <= pair[1].0, "overlapping edits in {path}: {pair:?}");
+            }
             for (start, end, new_text) in edits.into_iter().rev() {
                 text.replace_range(start..end, &new_text);
             }
@@ -207,5 +233,15 @@ impl Project {
         }
         result.sort();
         result
+    }
+
+    /// The code actions of `kind` at the cursor, for the given diagnostics.
+    pub fn code_actions(&self, kind: &str, diagnostics: &str) -> Vec<lsproto::CodeAction> {
+        let response: lsproto::CodeActionResponse = self.typed(
+            Method::TEXT_DOCUMENT_CODE_ACTION,
+            &format!(r#","context":{{"diagnostics":{diagnostics},"only":["{kind}"]}}"#),
+        );
+        let actions = response.command_or_code_action_array.unwrap_or_default();
+        actions.into_iter().filter_map(|action| action.code_action).collect()
     }
 }

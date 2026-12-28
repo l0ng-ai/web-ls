@@ -21,6 +21,7 @@ web_syntax.workspace = true
 tsrs_ast.workspace = true
 tsrs_astnav.workspace = true
 tsrs_core.workspace = true
+tsrs_lint.workspace = true
 tsrs_ls.workspace = true
 tsrs_lsp.workspace = true
 tsrs_lsproto.workspace = true

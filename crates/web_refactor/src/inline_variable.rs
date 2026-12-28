@@ -7,7 +7,8 @@ use tsrs_core::{P, TextRange};
 use tsrs_lsproto::CodeActionKind;
 
 use crate::{
-    Edit, Refactoring, Selection, end_of, is_in_statement_list, line_start, start_of, text_of, walk,
+    Edit, Refactoring, Selection, end_of, is_in_statement_list, removal_range, start_of, text_of,
+    walk,
 };
 
 pub fn inline_variable(selection: &Selection) -> Option<Refactoring> {
@@ -80,6 +81,21 @@ pub fn inline_variable(selection: &Selection) -> Option<Refactoring> {
         return None;
     }
 
+    // `if (a) f(a)` narrows `a`; TypeScript does the same only for expressions that are references.
+    let is_reference = matches!(
+        initializer.kind(),
+        Kind::Identifier | Kind::ThisKeyword | Kind::PropertyAccessExpression
+    );
+    if !is_reference {
+        let declared = checker.get_type_of_symbol_exported(symbol);
+        if references.iter().any(|&reference| {
+            !ast::is_part_of_type_query(reference)
+                && checker.get_type_at_location(reference) != declared
+        }) {
+            return None;
+        }
+    }
+
     let effects = has_effects(initializer);
     let home = ast::get_containing_function(name);
     for &reference in &references {
@@ -112,8 +128,7 @@ pub fn inline_variable(selection: &Selection) -> Option<Refactoring> {
     }
 
     let value = text_of(initializer, file);
-    let mut edits =
-        vec![Edit { range: statement_lines(selection, statement), text: String::new() }];
+    let mut edits = vec![Edit { range: removal_range(statement, file), text: String::new() }];
     edits.extend(references.iter().map(|&reference| {
         let text = if needs_parentheses(initializer, reference) {
             format!("({value})")
@@ -127,15 +142,15 @@ pub fn inline_variable(selection: &Selection) -> Option<Refactoring> {
             text: if is_shorthand { format!("{}: {text}", name.text()) } else { text },
         }
     }));
-    Some(Refactoring {
-        title: format!("Inline variable '{}'", name.text()),
-        kind: CodeActionKind::REFACTOR_INLINE,
+    Some(Refactoring::new(
+        format!("Inline variable '{}'", name.text()),
+        CodeActionKind::REFACTOR_INLINE,
         edits,
-    })
+    ))
 }
 
 /// The symbol an identifier refers to; for `{ a }` that is the variable, not the property.
-fn value_symbol(checker: &mut Checker, node: P<Node>) -> Option<P<Symbol>> {
+pub fn value_symbol(checker: &mut Checker, node: P<Node>) -> Option<P<Symbol>> {
     let parent = node.parent()?;
     if parent.kind() == Kind::ShorthandPropertyAssignment {
         return checker.get_shorthand_assignment_value_symbol(Some(parent));
@@ -154,7 +169,7 @@ fn is_property(symbol: P<Symbol>) -> bool {
 }
 
 /// Whether evaluating the expression twice, or later, could make a difference. Reading a property counts as pure.
-fn has_effects(expression: P<Node>) -> bool {
+pub fn has_effects(expression: P<Node>) -> bool {
     let mut found = false;
     let mut stack = vec![expression];
     while let Some(node) = stack.pop() {
@@ -200,7 +215,7 @@ fn has_effects(expression: P<Node>) -> bool {
     found
 }
 
-fn depends_on_function(expression: P<Node>) -> bool {
+pub fn depends_on_function(expression: P<Node>) -> bool {
     let mut found = false;
     walk(expression, &mut |node| {
         found |= matches!(
@@ -351,21 +366,4 @@ fn needs_parentheses(initializer: P<Node>, reference: P<Node>) -> bool {
     let is_comma = initializer.kind() == Kind::BinaryExpression
         && initializer.as_binary_expression().operator_token.kind() == Kind::CommaToken;
     !stands_alone || is_comma
-}
-
-/// The statement with its line, if nothing else is on it.
-fn statement_lines(selection: &Selection, statement: P<Node>) -> TextRange {
-    let text = selection.file.text();
-    let start = start_of(statement, selection.file);
-    let end = end_of(statement);
-    let line = line_start(text, start);
-    let rest = &text[end as usize..];
-    let blank = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-    let after = &rest[blank..];
-    let new_line =
-        if after.starts_with("\r\n") { 2 } else { u32::from(after.starts_with(['\n', '\r'])) };
-    if text[line as usize..start as usize].trim().is_empty() && (new_line > 0 || after.is_empty()) {
-        return TextRange::new(line, end + blank as u32 + new_line);
-    }
-    TextRange::new(start, end)
 }

@@ -8,6 +8,7 @@ mod completion;
 mod data;
 mod document;
 mod features;
+mod lint;
 
 use std::sync::{Arc, OnceLock};
 
@@ -248,7 +249,24 @@ impl Extension for WebExtension {
         params: &lsproto::CodeActionParams,
         actions: &mut Vec<lsproto::CommandOrCodeAction>,
     ) -> Result<(), Error> {
-        web_refactor::code_actions(ctx, ls, params, actions)
+        web_refactor::code_actions(ctx, ls, params, actions)?;
+        match self.index.get() {
+            Some(index) => lint::code_actions(ctx, ls, index, params, actions),
+            None => Ok(()),
+        }
+    }
+
+    fn diagnostics(
+        &self,
+        ctx: &Context,
+        ls: &LanguageService,
+        uri: &DocumentUri,
+        diagnostics: &mut Vec<lsproto::Diagnostic>,
+    ) -> Result<(), Error> {
+        if let Some(index) = self.index.get() {
+            lint::diagnostics(ctx, ls, index, uri, diagnostics);
+        }
+        Ok(())
     }
 
     fn definition(

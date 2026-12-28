@@ -3,20 +3,30 @@
 //! A refactoring is offered only if it keeps the program's meaning as far as the tree and the checker can tell;
 //! otherwise it is left out rather than offered with a warning.
 
+mod conversions;
+mod extract_function;
 mod extract_variable;
 mod inline_variable;
+mod move_to_file;
+mod quick_fixes;
+mod signature;
 
 use tsrs_ast::{self as ast, Kind, Node, SourceFile};
 use tsrs_core::collections::OrderedMap;
 use tsrs_core::context::Context;
 use tsrs_core::{P, TextRange};
 use tsrs_ls::LanguageService;
+use tsrs_ls::lsconv::file_name_to_document_uri;
 use tsrs_lsproto::{self as lsproto, CodeActionKind, Error};
 use tsrs_scanner::get_token_pos_of_node;
 use tsrs_spanmap::Feature;
 
-pub const KINDS: [CodeActionKind; 2] =
-    [CodeActionKind::REFACTOR_EXTRACT, CodeActionKind::REFACTOR_INLINE];
+pub const KINDS: [CodeActionKind; 4] = [
+    CodeActionKind::REFACTOR_EXTRACT,
+    CodeActionKind::REFACTOR_INLINE,
+    CodeActionKind::REFACTOR_MOVE,
+    CodeActionKind::REFACTOR_REWRITE,
+];
 
 /// A replacement of a range of the file.
 pub(crate) struct Edit {
@@ -29,6 +39,38 @@ pub(crate) struct Refactoring {
     pub kind: CodeActionKind,
     /// They do not overlap.
     pub edits: Vec<Edit>,
+    pub other_files: Vec<(P<SourceFile>, Vec<Edit>)>,
+    /// The name and text of a new file.
+    pub created: Option<(String, String)>,
+    /// The problem a quick fix solves.
+    pub diagnostic: Option<lsproto::Diagnostic>,
+}
+
+impl Refactoring {
+    pub fn new(title: impl Into<String>, kind: CodeActionKind, edits: Vec<Edit>) -> Refactoring {
+        Refactoring {
+            title: title.into(),
+            kind,
+            edits,
+            other_files: Vec::new(),
+            created: None,
+            diagnostic: None,
+        }
+    }
+}
+
+impl Edit {
+    pub fn replace(start: u32, end: u32, text: impl Into<String>) -> Edit {
+        Edit { range: TextRange::new(start, end), text: text.into() }
+    }
+
+    pub fn insert(at: u32, text: impl Into<String>) -> Edit {
+        Edit::replace(at, at, text)
+    }
+
+    pub fn delete(range: TextRange) -> Edit {
+        Edit { range, text: String::new() }
+    }
 }
 
 /// The file a refactoring works on and what is selected in it.
@@ -50,9 +92,12 @@ pub fn code_actions(
         None | Some([]) => true,
         Some(only) => only.iter().any(|&requested| requested.contains(kind)),
     };
-    if !KINDS.into_iter().any(wants) {
+    let wants_fixes = wants(CodeActionKind::QUICK_FIX) && !params.context.diagnostics.is_empty();
+    if !wants_fixes && !KINDS.into_iter().any(wants) {
         return Ok(());
     }
+    // Refactorings that search the whole program run only when the user asked for one, not on every cursor move.
+    let is_explicit = params.context.only.as_ref().is_some_and(|only| !only.is_empty());
     let uri = &params.text_document.uri;
     let (_, file) = ls.get_program_and_file(uri);
     let spans =
@@ -75,6 +120,22 @@ pub fn code_actions(
     if wants(CodeActionKind::REFACTOR_INLINE) {
         found.extend(inline_variable::inline_variable(&selection));
     }
+    if wants(CodeActionKind::REFACTOR_EXTRACT) {
+        found.extend(extract_function::extract_function(&selection));
+    }
+    if wants(CodeActionKind::REFACTOR_REWRITE) {
+        found.extend(conversions::conversions(&selection));
+        if is_explicit {
+            found.extend(signature::delete_unused(&selection));
+            found.extend(signature::remove_parameter(&selection));
+        }
+    }
+    if is_explicit && wants(CodeActionKind::REFACTOR_MOVE) {
+        found.extend(move_to_file::move_to_file(&selection));
+    }
+    if wants_fixes {
+        found.extend(quick_fixes::quick_fixes(&selection, &params.context.diagnostics));
+    }
     if let Some(err) = ctx.err() {
         return Err(err.into());
     }
@@ -89,25 +150,83 @@ fn to_action(
     uri: &lsproto::DocumentUri,
     refactoring: Refactoring,
 ) -> Option<lsproto::CommandOrCodeAction> {
-    let mut edits = Vec::with_capacity(refactoring.edits.len());
-    for edit in refactoring.edits {
-        let (range, fidelity) = selection.ls.converters().to_lsp_range(&selection.file, edit.range);
-        if !fidelity.is_exact() {
-            return None;
-        }
-        edits.push(lsproto::TextEdit { range, new_text: edit.text });
-    }
+    let convert = |file: P<SourceFile>, edits: Vec<Edit>| -> Option<Vec<lsproto::TextEdit>> {
+        edits
+            .into_iter()
+            .map(|edit| {
+                let (range, fidelity) = selection.ls.converters().to_lsp_range(&file, edit.range);
+                fidelity.is_exact().then_some(lsproto::TextEdit { range, new_text: edit.text })
+            })
+            .collect()
+    };
     let mut changes = OrderedMap::default();
-    changes.insert(uri.clone(), edits);
+    if !refactoring.edits.is_empty() {
+        changes.insert(uri.clone(), convert(selection.file, refactoring.edits)?);
+    }
+    for (file, edits) in refactoring.other_files {
+        let uri = file_name_to_document_uri(file.original_file_name());
+        changes.insert(uri, convert(file, edits)?);
+    }
+    let edit = match refactoring.created {
+        None => lsproto::WorkspaceEdit { changes: Some(changes), ..Default::default() },
+        Some((file_name, text)) => create_file_edit(selection.ctx, &file_name, text, changes)?,
+    };
     Some(lsproto::CommandOrCodeAction {
         code_action: Some(lsproto::CodeAction {
             title: refactoring.title,
             kind: Some(refactoring.kind),
-            edit: Some(lsproto::WorkspaceEdit { changes: Some(changes), ..Default::default() }),
+            edit: Some(edit),
+            diagnostics: refactoring.diagnostic.map(|diagnostic| vec![diagnostic]),
             ..Default::default()
         }),
         ..Default::default()
     })
+}
+
+/// An edit that creates a file, which only `documentChanges` can express. None if the client does not support it.
+fn create_file_edit(
+    ctx: &Context,
+    file_name: &str,
+    text: String,
+    changes: OrderedMap<lsproto::DocumentUri, Vec<lsproto::TextEdit>>,
+) -> Option<lsproto::WorkspaceEdit> {
+    let capabilities = lsproto::get_client_capabilities(ctx);
+    let supported = &capabilities.workspace.workspace_edit;
+    if !supported.document_changes
+        || !supported.resource_operations.contains(&lsproto::ResourceOperationKind::CREATE)
+    {
+        return None;
+    }
+    let document_edit = |uri: lsproto::DocumentUri, edits: Vec<lsproto::TextEdit>| {
+        let edits = edits
+            .into_iter()
+            .map(|edit| lsproto::TextEditOrAnnotatedTextEditOrSnippetTextEdit {
+                text_edit: Some(edit),
+                ..Default::default()
+            })
+            .collect();
+        lsproto::TextDocumentEditOrCreateFileOrRenameFileOrDeleteFile {
+            text_document_edit: Some(lsproto::TextDocumentEdit {
+                text_document: lsproto::OptionalVersionedTextDocumentIdentifier {
+                    uri,
+                    ..Default::default()
+                },
+                edits,
+            }),
+            ..Default::default()
+        }
+    };
+    let uri = file_name_to_document_uri(file_name);
+    let mut create_file = lsproto::CreateFile::default();
+    create_file.uri = uri.clone();
+    let create = lsproto::TextDocumentEditOrCreateFileOrRenameFileOrDeleteFile {
+        create_file: Some(create_file),
+        ..Default::default()
+    };
+    let content = lsproto::TextEdit { range: lsproto::Range::default(), new_text: text };
+    let mut document_changes = vec![create, document_edit(uri, vec![content])];
+    document_changes.extend(changes.into_iter().map(|(uri, edits)| document_edit(uri, edits)));
+    Some(lsproto::WorkspaceEdit { document_changes: Some(document_changes), ..Default::default() })
 }
 
 pub(crate) fn start_of(node: P<Node>, file: P<SourceFile>) -> u32 {
@@ -164,4 +283,63 @@ pub(crate) fn line_start(text: &str, position: u32) -> u32 {
 
 pub(crate) fn new_line_of(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+/// A node with its documentation, and with its line if nothing else is on it.
+pub(crate) fn removal_range(node: P<Node>, file: P<SourceFile>) -> TextRange {
+    let text = file.text();
+    let start = get_token_pos_of_node(node, file, true);
+    let end = end_of(node);
+    let line = line_start(text, start);
+    let rest = &text[end as usize..];
+    let blank = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    let after = &rest[blank..];
+    let new_line =
+        if after.starts_with("\r\n") { 2 } else { u32::from(after.starts_with(['\n', '\r'])) };
+    if text[line as usize..start as usize].trim().is_empty() && (new_line > 0 || after.is_empty()) {
+        return TextRange::new(line, end + blank as u32 + new_line);
+    }
+    TextRange::new(start, end)
+}
+
+/// The range that removes an element of a comma-separated list with one of its commas.
+pub(crate) fn list_element_range(
+    elements: &[P<Node>],
+    element: P<Node>,
+    file: P<SourceFile>,
+) -> TextRange {
+    let index = elements.iter().position(|&e| e == element).unwrap_or(0);
+    if let Some(&next) = elements.get(index + 1) {
+        return TextRange::new(start_of(element, file), start_of(next, file));
+    }
+    let start = match index.checked_sub(1) {
+        Some(previous) => end_of(elements[previous]),
+        None => start_of(element, file),
+    };
+    TextRange::new(start, end_of(element))
+}
+
+/// Where the declaration's own keyword or name starts, after `export`, `static` and the like.
+pub(crate) fn after_modifiers(node: P<Node>, file: P<SourceFile>) -> u32 {
+    match node.modifiers().and_then(|modifiers| modifiers.nodes().last().copied()) {
+        Some(last) => tsrs_scanner::skip_trivia(file.text(), end_of(last)),
+        None => start_of(node, file),
+    }
+}
+
+/// The file's indentation step: that of its first indented line, or two spaces.
+pub(crate) fn indentation_unit(text: &str) -> &str {
+    for line in text.lines() {
+        let width = line.len() - line.trim_start_matches([' ', '\t']).len();
+        // A comment's ` *` lines are not indented by a step.
+        if width == 0 || width == line.len() || line.as_bytes()[width] == b'*' {
+            continue;
+        }
+        return if line.starts_with('\t') { "\t" } else { &line[..width.min(4)] };
+    }
+    "  "
+}
+
+pub(crate) fn is_script_with_types(file: P<SourceFile>) -> bool {
+    [".ts", ".tsx", ".mts", ".cts"].iter().any(|extension| file.file_name().ends_with(extension))
 }

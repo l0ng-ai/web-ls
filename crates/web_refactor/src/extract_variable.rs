@@ -7,8 +7,8 @@ use tsrs_ls::lsutil::utilities::probably_uses_semicolons;
 use tsrs_lsproto::CodeActionKind;
 
 use crate::{
-    Edit, Refactoring, Selection, end_of, indentation_at, is_in_statement_list, line_start,
-    new_line_of, start_of, text_of, walk,
+    Edit, Refactoring, Selection, end_of, indentation_at, indentation_unit, is_in_statement_list,
+    line_start, new_line_of, start_of, text_of, walk,
 };
 
 /// Where the declaration goes.
@@ -59,7 +59,7 @@ pub fn extract_variable(selection: &Selection) -> Option<Refactoring> {
     {
         let edits =
             vec![Edit { range: TextRange::new(start, start), text: format!("const {name} = ") }];
-        return Some(Refactoring { title, kind, edits });
+        return Some(Refactoring::new(title, kind, edits));
     }
 
     let is_jsx_child = expression
@@ -111,11 +111,11 @@ pub fn extract_variable(selection: &Selection) -> Option<Refactoring> {
             after(format!("{semicolon}{new_line}{indentation}}}")),
         ],
     };
-    Some(Refactoring { title, kind, edits })
+    Some(Refactoring::new(title, kind, edits))
 }
 
 /// The expression the selection covers exactly, not counting surrounding whitespace.
-fn selected_expression(selection: &Selection) -> Option<P<Node>> {
+pub fn selected_expression(selection: &Selection) -> Option<P<Node>> {
     let file = selection.file;
     let selected = &file.text()[selection.start as usize..selection.end as usize];
     let trimmed = selected.trim();
@@ -133,7 +133,7 @@ fn selected_expression(selection: &Selection) -> Option<P<Node>> {
     })
 }
 
-fn is_extractable(expression: P<Node>) -> bool {
+pub fn is_extractable(expression: P<Node>) -> bool {
     if matches!(
         expression.kind(),
         Kind::SuperKeyword
@@ -254,7 +254,7 @@ fn uses_names_declared_in(selection: &Selection, expression: P<Node>, anchor: P<
     })
 }
 
-fn is_member(declaration: P<Node>) -> bool {
+pub fn is_member(declaration: P<Node>) -> bool {
     matches!(
         declaration.kind(),
         Kind::PropertyAssignment
@@ -269,7 +269,7 @@ fn is_member(declaration: P<Node>) -> bool {
     )
 }
 
-fn is_inside(node: P<Node>, container: P<Node>) -> bool {
+pub fn is_inside(node: P<Node>, container: P<Node>) -> bool {
     container.pos() <= node.pos() && node.end() <= container.end()
 }
 
@@ -335,7 +335,7 @@ fn local_name(name: &str) -> String {
 }
 
 /// Whether the identifier names a member, which a variable cannot clash with.
-fn is_member_name(node: P<Node>) -> bool {
+pub fn is_member_name(node: P<Node>) -> bool {
     node.parent().is_some_and(|parent| match parent.kind() {
         Kind::PropertyAccessExpression => parent.as_property_access_expression().name == node,
         // `{ a }` reads the variable `a`.
@@ -344,7 +344,7 @@ fn is_member_name(node: P<Node>) -> bool {
     })
 }
 
-fn unique_name(selection: &Selection, base: &str) -> String {
+pub fn unique_name(selection: &Selection, base: &str) -> String {
     let mut used = FxHashSet::default();
     walk(selection.file.as_node(), &mut |node| {
         if node.kind() == Kind::Identifier && !is_member_name(node) {
@@ -418,17 +418,4 @@ fn is_reserved(name: &str) -> bool {
             | "with"
             | "yield"
     )
-}
-
-/// The file's indentation step: that of its first indented line, or two spaces.
-fn indentation_unit(text: &str) -> &str {
-    for line in text.lines() {
-        let width = line.len() - line.trim_start_matches([' ', '\t']).len();
-        // A comment's ` *` lines are not indented by a step.
-        if width == 0 || width == line.len() || line.as_bytes()[width] == b'*' {
-            continue;
-        }
-        return if line.starts_with('\t') { "\t" } else { &line[..width.min(4)] };
-    }
-    "  "
 }
