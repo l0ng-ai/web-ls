@@ -20,6 +20,20 @@ fn failed(message: impl Into<String>) -> Error {
     Error::wrap_code(ErrorCode::REQUEST_FAILED, Error::new(message))
 }
 
+fn markdown_hover(value: String, range: lsproto::Range) -> lsproto::Hover {
+    lsproto::Hover {
+        contents: lsproto::MarkupContentOrStringOrMarkedStringWithLanguageOrMarkedStrings {
+            markup_content: Some(lsproto::MarkupContent {
+                kind: lsproto::MarkupKind::MARKDOWN,
+                value,
+            }),
+            ..Default::default()
+        },
+        range: Some(range),
+        ..Default::default()
+    }
+}
+
 impl Workspace {
     #[expect(clippy::unused_self, reason = "Every feature is a method of the workspace.")]
     pub(crate) fn diagnostics(
@@ -143,7 +157,9 @@ impl Workspace {
         document: &Document,
         position: lsproto::Position,
     ) -> Option<lsproto::Hover> {
-        let (fact, occurrences) = self.occurrences_at(document, position)?;
+        let Some((fact, occurrences)) = self.occurrences_at(document, position) else {
+            return self.utility_hover(document, position);
+        };
         let mut value = String::new();
         let definitions = occurrences.iter().flat_map(|file| {
             file.facts
@@ -160,19 +176,47 @@ impl Workspace {
             let _ = write!(value, "{name}\n```scss\n{source}\n```\n");
         }
         if value.is_empty() {
+            return self.utility_hover(document, position);
+        }
+        Some(markdown_hover(value, document.range(fact.span)))
+    }
+
+    /// The CSS of a Tailwind class.
+    fn utility_hover(
+        &self,
+        document: &Document,
+        position: lsproto::Position,
+    ) -> Option<lsproto::Hover> {
+        let offset = document.offset(position) as usize;
+        let is_end = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ';' | '{' | '}');
+        let start = document.text[..offset].rfind(is_end).map_or(0, |i| i + 1);
+        let end = document.text[offset..].find(is_end).map_or(document.text.len(), |n| offset + n);
+        let span = Span::new(start, end);
+        // A class attribute, a string of a script, or `@apply`.
+        let is_class = match document.kind {
+            FileKind::Script => self
+                .index
+                .name_at(&document.path, offset as u32)
+                .is_some_and(|(name, _)| name.kind == NameKind::Class),
+            FileKind::Markup | FileKind::Style(_) => match document.style_at(offset as u32) {
+                Some(style) => {
+                    let before = &style.source[..start - style.start as usize];
+                    let statement =
+                        before.rfind(['{', '}', ';']).map_or(before, |i| &before[i + 1..]);
+                    statement.trim_start().starts_with("@apply")
+                }
+                None => web_syntax::html::parse(&document.text)
+                    .class_values
+                    .iter()
+                    .any(|value| value.touches(offset as u32)),
+            },
+        };
+        if !is_class || !self.uses_tailwind(&document.path) {
             return None;
         }
-        Some(lsproto::Hover {
-            contents: lsproto::MarkupContentOrStringOrMarkedStringWithLanguageOrMarkedStrings {
-                markup_content: Some(lsproto::MarkupContent {
-                    kind: lsproto::MarkupKind::MARKDOWN,
-                    value,
-                }),
-                ..Default::default()
-            },
-            range: Some(document.range(fact.span)),
-            ..Default::default()
-        })
+        let theme = self.index.defined_names(NameKind::CustomProperty, &document.path);
+        let css = crate::tailwind::css_of(span.text(&document.text), &theme)?;
+        Some(markdown_hover(format!("```css\n{css}```\n"), document.range(span)))
     }
 
     pub(crate) fn prepare_rename(

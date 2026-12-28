@@ -26,10 +26,11 @@ fn adjust_file<'e>(
     let Some(path) = crate::path_of(uri) else {
         return;
     };
-    let is_vue = path.ends_with(".vue");
-    if !is_vue && !path.ends_with(".svelte") && !path.ends_with(".astro") {
-        return;
-    }
+    let is_vue = match path.rsplit_once('.') {
+        Some((_, "vue")) => true,
+        Some((_, "svelte" | "astro")) => false,
+        _ => return,
+    };
     let Some(document) = workspace.document(&path) else {
         return;
     };

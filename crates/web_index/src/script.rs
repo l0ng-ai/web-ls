@@ -16,13 +16,21 @@ pub struct ScriptFacts {
     pub imports: Vec<Box<str>>,
 }
 
+/// A script that cannot have JSX, and so has style names only if it imports a CSS Module.
+pub fn is_plain_script(path: &str) -> bool {
+    [".ts", ".mts", ".cts"].iter().any(|extension| path.ends_with(extension))
+}
+
+/// Whether the script can contain style names.
+pub fn is_relevant(path: &str, text: &str) -> bool {
+    let contains = |needle: &str| memmem::find(text.as_bytes(), needle.as_bytes()).is_some();
+    [".module.css", ".module.scss", ".module.less"].into_iter().any(contains)
+        || !is_plain_script(path) && ["className", "class="].into_iter().any(contains)
+}
+
 /// Parses `text` only if it can contain style names, and frees the tree before returning.
 pub fn scan(path: &str, text: &str) -> ScriptFacts {
-    let bytes = text.as_bytes();
-    let relevant = ["className", "class=", ".module."]
-        .iter()
-        .any(|needle| memmem::find(bytes, needle.as_bytes()).is_some());
-    if !relevant {
+    if !is_relevant(path, text) {
         return ScriptFacts::default();
     }
     let region = Region::new(text.len() * 8);

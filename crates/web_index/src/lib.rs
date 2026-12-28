@@ -16,7 +16,10 @@ use tsrs_vfs::FS;
 use web_syntax::css::{self, Dialect};
 use web_syntax::{Fact, NameKind, Role, Span, html};
 
-pub use script::{ScriptFacts, collect as collect_script, css_module_binding, is_css_module};
+pub use script::{
+    ScriptFacts, collect as collect_script, css_module_binding, is_css_module, is_plain_script,
+    is_relevant,
+};
 
 /// Larger files are bundles, not sources.
 const MAX_FILE_SIZE: usize = 1 << 20;
@@ -140,6 +143,31 @@ struct Overlay {
     stale: bool,
 }
 
+/// Scripts not read yet. Without a stylesheet or markup their class names connect to nothing, and those without JSX
+/// need a CSS Module.
+#[derive(Default)]
+struct Postponed {
+    scripts: Vec<Box<str>>,
+    has_styles: bool,
+    has_modules: bool,
+}
+
+impl Postponed {
+    /// Notes a file that is not a script.
+    fn found(&mut self, path: &str) {
+        self.has_styles = true;
+        self.has_modules |= is_css_module(path);
+    }
+
+    fn take_ready(&mut self) -> Vec<Box<str>> {
+        if !self.has_styles {
+            return Vec::new();
+        }
+        let has_modules = self.has_modules;
+        self.scripts.extract_if(.., |path| has_modules || !is_plain_script(path)).collect()
+    }
+}
+
 #[derive(Default)]
 struct State {
     files: FxHashMap<Arc<str>, Arc<FileFacts>>,
@@ -182,6 +210,7 @@ pub struct Index {
     overlays: Mutex<FxHashMap<Box<str>, Overlay>>,
     /// Files changed on disk since the last query.
     changed: Mutex<FxHashSet<Box<str>>>,
+    postponed: Mutex<Postponed>,
     scanned: (Mutex<bool>, Condvar),
     closed: AtomicBool,
 }
@@ -193,6 +222,7 @@ impl Index {
             state: RwLock::default(),
             overlays: Mutex::default(),
             changed: Mutex::default(),
+            postponed: Mutex::default(),
             scanned: (Mutex::new(false), Condvar::new()),
             closed: AtomicBool::new(false),
         }
@@ -213,9 +243,16 @@ impl Index {
                     break;
                 }
                 let path = tspath::combine_paths(&directory, &[name]);
-                if FileKind::from_path(name).is_some()
-                    && !self.overlays.lock().unwrap().contains_key(path.as_str())
-                {
+                let Some(kind) = FileKind::from_path(name) else {
+                    continue;
+                };
+                if self.overlays.lock().unwrap().contains_key(path.as_str()) {
+                    continue;
+                }
+                if kind == FileKind::Script {
+                    self.postponed.lock().unwrap().scripts.push(path.into());
+                } else {
+                    self.postponed.lock().unwrap().found(&path);
                     self.update(&path);
                 }
             }
@@ -231,7 +268,23 @@ impl Index {
                     .map(|name| tspath::combine_paths(&directory, &[name])),
             );
         }
+        self.read_postponed();
         self.finish_scan();
+        // The thread ends here, and nothing else would return what it read the files into.
+        tsrs_core::memsplit::heap_collect(true);
+    }
+
+    fn read_postponed(&self) {
+        let ready = self.postponed.lock().unwrap().take_ready();
+        for path in ready {
+            // Relaxed: see `scan`.
+            if self.closed.load(Ordering::Relaxed) {
+                break;
+            }
+            if !self.overlays.lock().unwrap().contains_key(&path) {
+                self.update(&path);
+            }
+        }
     }
 
     fn finish_scan(&self) {
@@ -255,6 +308,7 @@ impl Index {
 
     /// The text of an open document replaces the file's.
     pub fn set_overlay(&self, path: &str, text: Arc<str>) {
+        self.note(path);
         self.overlays.lock().unwrap().insert(path.into(), Overlay { text, stale: true });
     }
 
@@ -271,7 +325,14 @@ impl Index {
         if FileKind::from_path(path).is_some()
             && !path.split('/').any(|part| SKIPPED_DIRECTORIES.contains(&part))
         {
+            self.note(path);
             self.changed.lock().unwrap().insert(path.into());
+        }
+    }
+
+    fn note(&self, path: &str) {
+        if FileKind::from_path(path).is_some_and(|kind| kind != FileKind::Script) {
+            self.postponed.lock().unwrap().found(path);
         }
     }
 
@@ -291,6 +352,7 @@ impl Index {
         for path in paths {
             self.update(&path);
         }
+        self.read_postponed();
     }
 
     fn update(&self, path: &str) {

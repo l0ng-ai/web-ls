@@ -8,10 +8,13 @@ use web_syntax::{NameKind, Role, Span, html};
 use crate::Workspace;
 use crate::data::{AT_RULES, COLORS, GLOBAL_VALUES, PROPERTIES, PSEUDO_CLASSES, PSEUDO_ELEMENTS};
 use crate::document::{Document, Style};
+use crate::tailwind;
 
 /// Items that replace the word before the cursor.
 struct Items {
     range: lsproto::Range,
+    /// Whether typing on gives other items.
+    is_incomplete: bool,
     list: Vec<lsproto::CompletionItem>,
 }
 
@@ -36,7 +39,11 @@ impl Items {
 
     fn response(self) -> lsproto::CompletionResponse {
         lsproto::CompletionResponse {
-            list: Some(lsproto::CompletionList { items: self.list, ..Default::default() }),
+            list: Some(lsproto::CompletionList {
+                items: self.list,
+                is_incomplete: self.is_incomplete,
+                ..Default::default()
+            }),
             ..Default::default()
         }
     }
@@ -54,7 +61,7 @@ fn word_start(text: &str, offset: u32) -> u32 {
 
 impl Workspace {
     fn items(document: &Document, start: u32, end: u32) -> Items {
-        Items { range: document.range(Span { start, end }), list: Vec::new() }
+        Items { range: document.range(Span { start, end }), is_incomplete: false, list: Vec::new() }
     }
 
     pub(crate) fn completion(
@@ -73,7 +80,8 @@ impl Workspace {
                 return self.class_names(document, offset).response();
             }
         }
-        Items { range: lsproto::Range::default(), list: Vec::new() }.response()
+        Items { range: lsproto::Range::default(), is_incomplete: false, list: Vec::new() }
+            .response()
     }
 
     fn class_names(&self, document: &Document, offset: u32) -> Items {
@@ -85,6 +93,22 @@ impl Workspace {
         let mut items = Self::items(document, start, offset);
         for name in self.index.defined_names(NameKind::Class, &document.path) {
             items.add(name, CompletionItemKind::CLASS);
+        }
+        if self.uses_tailwind(&document.path) {
+            items.is_incomplete = true;
+            let theme = self.index.defined_names(NameKind::CustomProperty, &document.path);
+            let typed = &document.text[start as usize..offset as usize];
+            for utility in tailwind::complete(typed, &theme) {
+                let kind = if utility.css.contains("var(--color-") {
+                    CompletionItemKind::COLOR
+                } else {
+                    CompletionItemKind::CONSTANT
+                };
+                items.add(utility.name, kind);
+                if let Some(item) = items.list.last_mut() {
+                    item.detail = (!utility.css.is_empty()).then_some(utility.css);
+                }
+            }
         }
         items
     }
@@ -150,6 +174,9 @@ impl Workspace {
             let mut items = from(start);
             add_names(&mut items, NameKind::Mixin, CompletionItemKind::FUNCTION);
             return items.response();
+        }
+        if statement.starts_with("@apply") {
+            return self.class_names(document, offset).response();
         }
         if statement.starts_with("@extend") && sigil == Some('%') {
             let mut items = from(start);

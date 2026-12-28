@@ -10,6 +10,7 @@ mod document;
 mod features;
 mod lint;
 mod rename;
+mod tailwind;
 
 use std::sync::{Arc, OnceLock};
 
@@ -19,7 +20,7 @@ use tsrs_lsp::extension::{Dispatch, Extension};
 use tsrs_lsproto::{self as lsproto, DocumentUri, Error, Json, Method, RequestMessage, Value};
 use tsrs_project::BuiltinContentMappers;
 use tsrs_vfs::FS;
-use web_index::{FileKind, Index};
+use web_index::{FileKind, Index, is_plain_script, is_relevant};
 use web_syntax::PositionEncoding;
 
 use crate::document::Document;
@@ -50,10 +51,20 @@ impl WebExtension {
     }
 
     /// The document of a request the TypeScript server handles, if this crate indexes it.
-    fn document(&self, uri: &DocumentUri) -> Option<(Workspace, Document)> {
+    fn document(&self, ls: &LanguageService, uri: &DocumentUri) -> Option<(Workspace, Document)> {
         let path = path_of(uri)?;
         FileKind::from_path(&path)?;
         let workspace = self.workspace()?;
+        if is_plain_script(&path) {
+            // Edits of these are not followed (`dispatch`): few have style names.
+            let text = ls.get_program_and_file(uri).1.text();
+            if !is_relevant(&path, text) {
+                return None;
+            }
+            if workspace.index.text(&path).is_none_or(|indexed| *indexed != *text) {
+                workspace.index.set_overlay(&path, text.into());
+            }
+        }
         let document = workspace.document(&path)?;
         Some((workspace, document))
     }
@@ -235,7 +246,10 @@ impl Extension for WebExtension {
         let Some(path) = path_of(&uri) else {
             return Ok(Dispatch::Pass);
         };
-        workspace.sync(req)?;
+        // The project system has the text of open scripts; a copy is worth it only where style names are likely.
+        if !is_plain_script(&path) || req.method == Method::TEXT_DOCUMENT_DID_CLOSE {
+            workspace.sync(req)?;
+        }
         if !is_owned(&path) {
             return Ok(Dispatch::Pass);
         }
@@ -282,7 +296,7 @@ impl Extension for WebExtension {
             lint::diagnostics(ctx, ls, index, uri, diagnostics);
         }
         // Astro has JSX whatever the project's `jsx` option is.
-        if uri.0.ends_with(".astro") {
+        if matches!(uri.0.rsplit_once('.'), Some((_, "astro"))) {
             diagnostics.retain(|diagnostic| {
                 diagnostic.code.as_ref().and_then(|code| code.integer) != Some(17004)
             });
@@ -293,10 +307,10 @@ impl Extension for WebExtension {
     fn definition(
         &self,
         _ctx: &Context,
-        _ls: &LanguageService,
+        ls: &LanguageService,
         params: &lsproto::DefinitionParams,
     ) -> Result<Option<lsproto::DefinitionResponse>, Error> {
-        let Some((workspace, document)) = self.document(&params.text_document.uri) else {
+        let Some((workspace, document)) = self.document(ls, &params.text_document.uri) else {
             return Ok(None);
         };
         let response = workspace.definition(&document, params.position);
@@ -306,10 +320,10 @@ impl Extension for WebExtension {
     fn hover(
         &self,
         _ctx: &Context,
-        _ls: &LanguageService,
+        ls: &LanguageService,
         params: &lsproto::HoverParams,
     ) -> Result<Option<lsproto::HoverResponse>, Error> {
-        let Some((workspace, document)) = self.document(&params.text_document.uri) else {
+        let Some((workspace, document)) = self.document(ls, &params.text_document.uri) else {
             return Ok(None);
         };
         let hover = workspace.hover(&document, params.position);
@@ -323,7 +337,7 @@ impl Extension for WebExtension {
         params: &lsproto::CompletionParams,
     ) -> Result<Option<lsproto::CompletionResponse>, Error> {
         let uri = &params.text_document.uri;
-        let Some((workspace, document)) = self.document(uri) else {
+        let Some((workspace, document)) = self.document(ls, uri) else {
             return Ok(None);
         };
         if document.kind == FileKind::Script {
