@@ -88,11 +88,29 @@ pub fn inline_variable(selection: &Selection) -> Option<Refactoring> {
     );
     if !is_reference {
         let declared = checker.get_type_of_symbol_exported(symbol);
-        if references.iter().any(|&reference| {
-            !ast::is_part_of_type_query(reference)
+        for &reference in &references {
+            if !ast::is_part_of_type_query(reference)
                 && checker.get_type_at_location(reference) != declared
-        }) {
-            return None;
+            {
+                return None;
+            }
+            // `if (a.b) f(a.b)` narrows `a.b` through `a`.
+            let mut node = reference;
+            while references.len() > 1
+                && let Some(access) = node.parent().filter(|parent| {
+                    parent.kind() == Kind::PropertyAccessExpression
+                        && parent.expression() == Some(node)
+                })
+            {
+                let property = checker.get_symbol_at_location_exported(access.name()?);
+                if property.is_some_and(|property| {
+                    checker.get_type_of_symbol_exported(property)
+                        != checker.get_type_at_location(access)
+                }) {
+                    return None;
+                }
+                node = access;
+            }
         }
     }
 

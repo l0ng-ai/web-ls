@@ -97,6 +97,14 @@ fn inline_variable() {
         ("const b = 1;\nconst /*|*/a = b;\nfunction f(b: number) { return a; }\n", None),
         ("export const /*|*/a = 1;\nf(a);\n", None),
         // Only the variable is narrowed.
+        (
+            "declare const x: any;\nconst /*|*/a = x as { b?: string };\nif (a.b) a.b.length;\n",
+            None,
+        ),
+        (
+            "declare const x: any;\nconst /*|*/a = x as { b: string };\nf(a.b, a.b);\n",
+            Some("declare const x: any;\nf((x as { b: string }).b, (x as { b: string }).b);\n"),
+        ),
         ("declare const x: any;\nconst /*|*/a = x as string | null;\nif (a) a.b;\n", None),
         ("const /*|*/a = 1;\n", None),
     ] {
