@@ -1,0 +1,58 @@
+{
+  "name": "web-ls",
+  "displayName": "web-ls",
+  "description": "TypeScript, stylesheets, markup and component files in one language server",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "publisher": "tsrs",
+  "engines": { "vscode": "^1.95.0" },
+  "categories": ["Programming Languages"],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:typescript",
+    "onLanguage:typescriptreact",
+    "onLanguage:javascript",
+    "onLanguage:javascriptreact",
+    "onLanguage:vue",
+    "onLanguage:svelte",
+    "onLanguage:astro",
+    "onLanguage:html",
+    "onLanguage:css",
+    "onLanguage:scss",
+    "onLanguage:less"
+  ],
+  "contributes": {
+    "languages": [
+      { "id": "vue", "extensions": [".vue"], "aliases": ["Vue"] },
+      { "id": "svelte", "extensions": [".svelte"], "aliases": ["Svelte"] },
+      { "id": "astro", "extensions": [".astro"], "aliases": ["Astro"] }
+    ],
+    "commands": [{ "command": "web-ls.restart", "title": "Restart Server", "category": "web-ls" }],
+    "configuration": {
+      "title": "web-ls",
+      "properties": {
+        "web-ls.path": {
+          "type": "string",
+          "default": "web-ls",
+          "scope": "machine",
+          "description": "The web-ls binary. A name without a directory is looked up in PATH."
+        },
+        "web-ls.runExternalCode": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "Let projects run the content mappers they configure."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "typescript.validate.enable": false,
+      "javascript.validate.enable": false,
+      "css.validate": false,
+      "scss.validate": false,
+      "less.validate": false
+    }
+  },
+  "dependencies": { "vscode-languageclient": "^9.0.1" }
+}
