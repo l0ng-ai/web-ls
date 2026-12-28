@@ -1,0 +1,26 @@
+[package]
+name = "web_cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+categories.workspace = true
+keywords.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Language server for TypeScript, JavaScript, stylesheets and markup"
+
+[lints]
+workspace = true
+
+[dependencies]
+web_ls.workspace = true
+tsrs_cli.workspace = true
+tsrs_core.workspace = true
+mimalloc-safe.workspace = true
+
+[[bin]]
+name = "web-ls"
+path = "src/main.rs"
+test = false

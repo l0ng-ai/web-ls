@@ -1,0 +1,304 @@
+//! The web languages of the language server: stylesheets and markup, and the names they share with scripts.
+//!
+//! It runs inside the TypeScript server (`tsrs_lsp::extension`). Documents only it knows (stylesheets and HTML) never
+//! reach the project system. Scripts and component files stay with TypeScript, which asks here first for the names
+//! that come from stylesheets.
+
+mod completion;
+mod data;
+mod document;
+mod features;
+
+use std::sync::{Arc, OnceLock};
+
+use tsrs_core::context::Context;
+use tsrs_ls::LanguageService;
+use tsrs_lsp::extension::{Dispatch, Extension};
+use tsrs_lsproto::{self as lsproto, DocumentUri, Error, Json, Method, RequestMessage, Value};
+use tsrs_vfs::FS;
+use web_index::{FileKind, Index};
+use web_syntax::PositionEncoding;
+
+use crate::document::Document;
+
+#[derive(Default)]
+pub struct WebExtension {
+    encoding: OnceLock<PositionEncoding>,
+    index: OnceLock<Arc<Index>>,
+}
+
+/// What the features work with.
+#[derive(Clone)]
+pub(crate) struct Workspace {
+    pub index: Arc<Index>,
+    pub encoding: PositionEncoding,
+}
+
+impl WebExtension {
+    pub fn new() -> Arc<WebExtension> {
+        Arc::default()
+    }
+
+    fn workspace(&self) -> Option<Workspace> {
+        Some(Workspace {
+            index: Arc::clone(self.index.get()?),
+            encoding: self.encoding.get().copied().unwrap_or(PositionEncoding::Utf16),
+        })
+    }
+
+    /// The document of a request the TypeScript server handles, if this crate indexes it.
+    fn document(&self, uri: &DocumentUri) -> Option<(Workspace, Document)> {
+        let path = path_of(uri)?;
+        FileKind::from_path(&path)?;
+        let workspace = self.workspace()?;
+        let document = workspace.document(&path)?;
+        Some((workspace, document))
+    }
+}
+
+fn path_of(uri: &DocumentUri) -> Option<String> {
+    uri.check().is_ok().then(|| uri.file_name())
+}
+
+/// Whether TypeScript has no part in the file.
+fn is_owned(path: &str) -> bool {
+    match FileKind::from_path(path) {
+        Some(FileKind::Style(_)) => true,
+        Some(FileKind::Markup) => matches!(path.rsplit_once('.'), Some((_, "html" | "htm"))),
+        _ => false,
+    }
+}
+
+/// `textDocument.uri` of any request's params.
+fn uri_of(params: Option<&Value>) -> Option<DocumentUri> {
+    let Value::Object(params) = params? else {
+        return None;
+    };
+    let Value::Object(document) = params.get("textDocument")? else {
+        return None;
+    };
+    let Value::String(uri) = document.get("uri")? else {
+        return None;
+    };
+    Some(DocumentUri(uri.clone()))
+}
+
+impl Workspace {
+    fn sync(&self, req: &RequestMessage) -> Result<(), Error> {
+        match req.method {
+            Method::TEXT_DOCUMENT_DID_OPEN => {
+                let params = req.unmarshal_params::<lsproto::DidOpenTextDocumentParams>()?;
+                if let Some(path) = path_of(&params.text_document.uri)
+                    && FileKind::from_path(&path).is_some()
+                {
+                    self.index.set_overlay(&path, params.text_document.text.into());
+                }
+            }
+            Method::TEXT_DOCUMENT_DID_CHANGE => {
+                let params = req.unmarshal_params::<lsproto::DidChangeTextDocumentParams>()?;
+                if let Some(path) = path_of(&params.text_document.uri)
+                    && let Some(text) = self.index.overlay(&path)
+                {
+                    let text = document::apply(&text, &params.content_changes, self.encoding);
+                    self.index.set_overlay(&path, text.into());
+                }
+            }
+            Method::TEXT_DOCUMENT_DID_CLOSE => {
+                let params = req.unmarshal_params::<lsproto::DidCloseTextDocumentParams>()?;
+                if let Some(path) = path_of(&params.text_document.uri) {
+                    self.index.remove_overlay(&path);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Answers a request about a document this crate owns. Unsupported requests get an empty result: the server
+    /// announces its capabilities for all languages at once.
+    fn answer(&self, path: &str, req: &RequestMessage) -> Result<Value, Error> {
+        let Some(document) = self.document(path) else {
+            return Ok(Value::Null);
+        };
+        Ok(match req.method {
+            Method::TEXT_DOCUMENT_DIAGNOSTIC => self.diagnostics(&document).to_json(),
+            Method::TEXT_DOCUMENT_HOVER => {
+                let params = req.unmarshal_params::<lsproto::HoverParams>()?;
+                lsproto::HoverOrNull { hover: self.hover(&document, params.position) }.to_json()
+            }
+            Method::TEXT_DOCUMENT_DEFINITION => {
+                let params = req.unmarshal_params::<lsproto::DefinitionParams>()?;
+                self.definition(&document, params.position).to_json()
+            }
+            Method::TEXT_DOCUMENT_REFERENCES => {
+                let params = req.unmarshal_params::<lsproto::ReferenceParams>()?;
+                self.references(&document, params.position, params.context.include_declaration)
+                    .to_json()
+            }
+            Method::TEXT_DOCUMENT_DOCUMENT_HIGHLIGHT => {
+                let params = req.unmarshal_params::<lsproto::DocumentHighlightParams>()?;
+                self.highlights(&document, params.position).to_json()
+            }
+            Method::TEXT_DOCUMENT_PREPARE_RENAME => {
+                let params = req.unmarshal_params::<lsproto::PrepareRenameParams>()?;
+                self.prepare_rename(&document, params.position).to_json()
+            }
+            Method::TEXT_DOCUMENT_RENAME => {
+                let params = req.unmarshal_params::<lsproto::RenameParams>()?;
+                self.rename(&document, params.position, &params.new_name)?.to_json()
+            }
+            Method::TEXT_DOCUMENT_COMPLETION => {
+                let params = req.unmarshal_params::<lsproto::CompletionParams>()?;
+                self.completion(&document, params.position).to_json()
+            }
+            Method::TEXT_DOCUMENT_DOCUMENT_SYMBOL => self.symbols(&document).to_json(),
+            Method::TEXT_DOCUMENT_FOLDING_RANGE => self.folding_ranges(&document).to_json(),
+            _ => Value::Null,
+        })
+    }
+}
+
+impl Extension for WebExtension {
+    fn initialize(&self, capabilities: &mut lsproto::ServerCapabilities) {
+        let encoding = match capabilities.position_encoding {
+            Some(lsproto::PositionEncodingKind::UTF8) => PositionEncoding::Utf8,
+            _ => PositionEncoding::Utf16,
+        };
+        let _ = self.encoding.set(encoding);
+        if let Some(options) = capabilities
+            .code_action_provider
+            .as_mut()
+            .and_then(|provider| provider.code_action_options.as_mut())
+        {
+            options.code_action_kinds.get_or_insert_default().extend(web_refactor::KINDS);
+        }
+    }
+
+    fn initialized(&self, workspace_roots: &[String], fs: Arc<dyn FS>) {
+        let index = Arc::new(Index::new(fs));
+        if self.index.set(Arc::clone(&index)).is_err() {
+            return;
+        }
+        let roots = workspace_roots.to_vec();
+        let scanned = Arc::clone(&index);
+        // Parsing recurses as deeply as the source nests, so the thread has a stack like the server's workers.
+        let spawned = std::thread::Builder::new()
+            .name("web-index".to_string())
+            .stack_size(512 << 20)
+            .spawn(move || scanned.scan(&roots));
+        if spawned.is_err() {
+            // Without the scan the index holds the open files only; do not let queries wait for it.
+            index.scan(&[]);
+        }
+    }
+
+    fn watch_globs(&self) -> Vec<String> {
+        vec![
+            "**/*.{css,pcss,postcss,scss,less,html,htm,vue,svelte,astro}".to_string(),
+            "**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}".to_string(),
+        ]
+    }
+
+    fn watched_files_changed(&self, changes: &[lsproto::FileEvent]) {
+        if let Some(index) = self.index.get() {
+            for path in changes.iter().filter_map(|change| path_of(&change.uri)) {
+                index.file_changed(&path);
+            }
+        }
+    }
+
+    fn dispatch(&self, _ctx: &Context, req: &RequestMessage) -> Result<Dispatch, Error> {
+        if req.method == Method::COMPLETION_ITEM_RESOLVE {
+            // Items of this crate are complete and carry no data.
+            let ours =
+                matches!(&req.params, Some(Value::Object(item)) if item.get("data").is_none());
+            let item = req.params.clone().unwrap_or_default();
+            return Ok(if ours {
+                Dispatch::Respond(Box::new(move || Ok(item)))
+            } else {
+                Dispatch::Pass
+            });
+        }
+        let (Some(workspace), Some(uri)) = (self.workspace(), uri_of(req.params.as_ref())) else {
+            return Ok(Dispatch::Pass);
+        };
+        let Some(path) = path_of(&uri) else {
+            return Ok(Dispatch::Pass);
+        };
+        workspace.sync(req)?;
+        if !is_owned(&path) {
+            return Ok(Dispatch::Pass);
+        }
+        if req.id.is_none() {
+            return Ok(Dispatch::Handled);
+        }
+        let req = RequestMessage {
+            id: req.id.clone(),
+            method: req.method,
+            params: req.params.clone(),
+            ..Default::default()
+        };
+        Ok(Dispatch::Respond(Box::new(move || workspace.answer(&path, &req))))
+    }
+
+    fn code_actions(
+        &self,
+        ctx: &Context,
+        ls: &LanguageService,
+        params: &lsproto::CodeActionParams,
+        actions: &mut Vec<lsproto::CommandOrCodeAction>,
+    ) -> Result<(), Error> {
+        web_refactor::code_actions(ctx, ls, params, actions)
+    }
+
+    fn definition(
+        &self,
+        _ctx: &Context,
+        _ls: &LanguageService,
+        params: &lsproto::DefinitionParams,
+    ) -> Result<Option<lsproto::DefinitionResponse>, Error> {
+        let Some((workspace, document)) = self.document(&params.text_document.uri) else {
+            return Ok(None);
+        };
+        let response = workspace.definition(&document, params.position);
+        Ok(response.locations.as_ref().is_some_and(|found| !found.is_empty()).then_some(response))
+    }
+
+    fn hover(
+        &self,
+        _ctx: &Context,
+        _ls: &LanguageService,
+        params: &lsproto::HoverParams,
+    ) -> Result<Option<lsproto::HoverResponse>, Error> {
+        let Some((workspace, document)) = self.document(&params.text_document.uri) else {
+            return Ok(None);
+        };
+        let hover = workspace.hover(&document, params.position);
+        Ok(hover.map(|hover| lsproto::HoverOrNull { hover: Some(hover) }))
+    }
+
+    fn completion(
+        &self,
+        _ctx: &Context,
+        ls: &LanguageService,
+        params: &lsproto::CompletionParams,
+    ) -> Result<Option<lsproto::CompletionResponse>, Error> {
+        let uri = &params.text_document.uri;
+        let Some((workspace, document)) = self.document(uri) else {
+            return Ok(None);
+        };
+        if document.kind == FileKind::Script {
+            let (_, file) = ls.get_program_and_file(uri);
+            return Ok(workspace.script_completion(&document, file, params.position));
+        }
+        // A component file: only its styles and class attributes are ours.
+        let response = workspace.completion(&document, params.position);
+        Ok(response.list.as_ref().is_some_and(|list| !list.items.is_empty()).then_some(response))
+    }
+
+    fn shutdown(&self) {
+        if let Some(index) = self.index.get() {
+            index.close();
+        }
+    }
+}

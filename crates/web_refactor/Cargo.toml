@@ -1,0 +1,30 @@
+[package]
+name = "web_refactor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+categories.workspace = true
+keywords.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Refactorings on the tsrs AST and checker"
+
+[lints]
+workspace = true
+
+[dependencies]
+tsrs_ast.workspace = true
+tsrs_astnav.workspace = true
+tsrs_checker.workspace = true
+tsrs_core.workspace = true
+tsrs_ls.workspace = true
+tsrs_lsproto.workspace = true
+tsrs_scanner.workspace = true
+tsrs_spanmap.workspace = true
+rustc-hash.workspace = true
+
+[lib]
+test = false
+doctest = false

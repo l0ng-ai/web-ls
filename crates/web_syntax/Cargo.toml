@@ -1,0 +1,22 @@
+[package]
+name = "web_syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+categories.workspace = true
+keywords.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Error-tolerant CSS, SCSS, Less and HTML parsing for the web language server"
+
+[lints]
+workspace = true
+
+[dependencies]
+memchr.workspace = true
+
+[lib]
+test = false
+doctest = false
