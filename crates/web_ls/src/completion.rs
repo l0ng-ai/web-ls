@@ -8,7 +8,7 @@ use web_syntax::{NameKind, Role, Span, html};
 use crate::Workspace;
 use crate::data::{AT_RULES, COLORS, GLOBAL_VALUES, PROPERTIES, PSEUDO_CLASSES, PSEUDO_ELEMENTS};
 use crate::document::{Document, Style};
-use crate::tailwind;
+use crate::{markup, tailwind};
 
 /// Items that replace the word before the cursor.
 struct Items {
@@ -79,9 +79,35 @@ impl Workspace {
             if in_class {
                 return self.class_names(document, offset).response();
             }
+            if document.path.ends_with(".html") || document.path.ends_with(".htm") {
+                return Self::markup_completion(document, offset);
+            }
         }
         Items { range: lsproto::Range::default(), is_incomplete: false, list: Vec::new() }
             .response()
+    }
+
+    fn markup_completion(document: &Document, offset: u32) -> lsproto::CompletionResponse {
+        let mut items = Self::items(document, word_start(&document.text, offset), offset);
+        match markup::context(&document.text, offset as usize) {
+            Some(markup::Context::Tag) => {
+                for tag in markup::tags() {
+                    items.add(tag, CompletionItemKind::PROPERTY);
+                }
+            }
+            Some(markup::Context::Attribute { tag }) => {
+                for attribute in markup::attributes(tag) {
+                    items.add(attribute, CompletionItemKind::FIELD);
+                }
+            }
+            Some(markup::Context::Value { tag, attribute }) => {
+                for value in markup::values(tag, attribute) {
+                    items.add(value, CompletionItemKind::VALUE);
+                }
+            }
+            None => {}
+        }
+        items.response()
     }
 
     fn class_names(&self, document: &Document, offset: u32) -> Items {

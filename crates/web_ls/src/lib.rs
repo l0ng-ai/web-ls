@@ -4,11 +4,13 @@
 //! reach the project system. Scripts and component files stay with TypeScript, which asks here first for the names
 //! that come from stylesheets.
 
+mod color;
 mod completion;
 mod data;
 mod document;
 mod features;
 mod lint;
+mod markup;
 mod rename;
 mod tailwind;
 
@@ -190,6 +192,7 @@ impl Extension for WebExtension {
         {
             options.code_action_kinds.get_or_insert_default().extend(web_refactor::KINDS);
         }
+        capabilities.color_provider = Json::from_json(&Value::Bool(true)).ok();
     }
 
     fn initialized(&self, workspace_roots: &[String], fs: Arc<dyn FS>) {
@@ -253,6 +256,22 @@ impl Extension for WebExtension {
         // The project system has the text of open scripts; a copy is worth it only where style names are likely.
         if !is_plain_script(&path) || req.method == Method::TEXT_DOCUMENT_DID_CLOSE {
             workspace.sync(req)?;
+        }
+        // Clients ask about colors in every language; the TypeScript server does not know these requests.
+        if req.method == lsproto::TEXT_DOCUMENT_COLOR_PRESENTATION_INFO.method {
+            let colors = req.params.as_ref().map_or(Value::Null, color::presentations);
+            return Ok(Dispatch::Respond(Box::new(move || Ok(colors))));
+        }
+        if req.method == lsproto::TEXT_DOCUMENT_DOCUMENT_COLOR_INFO.method {
+            return Ok(Dispatch::Respond(Box::new(move || {
+                let document = FileKind::from_path(&path)
+                    .filter(|kind| *kind != FileKind::Script)
+                    .and_then(|_| workspace.document(&path));
+                Ok(document.map_or_else(
+                    || Value::Array(Vec::new()),
+                    |document| Workspace::document_colors(&document),
+                ))
+            })));
         }
         if !is_owned(&path) {
             return Ok(Dispatch::Pass);

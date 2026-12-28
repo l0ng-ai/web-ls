@@ -4,6 +4,7 @@ mod harness;
 #[path = "../../../tsrs_lsp/tests/integration/lsptestutil.rs"]
 #[expect(dead_code, reason = "shared with tsrs_lsp's tests, which use all of it")]
 mod lsptestutil;
+mod markup_test;
 mod quick_fix_test;
 mod refactor_test;
 mod style_test;
