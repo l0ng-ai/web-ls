@@ -78,7 +78,11 @@ fn path_of(uri: &DocumentUri) -> Option<String> {
 fn is_owned(path: &str) -> bool {
     match FileKind::from_path(path) {
         Some(FileKind::Style(_)) => true,
-        Some(FileKind::Markup) => matches!(path.rsplit_once('.'), Some((_, "html" | "htm"))),
+        // TypeScript has the templates of Angular components.
+        Some(FileKind::Markup) => {
+            matches!(path.rsplit_once('.'), Some((_, "html" | "htm")))
+                && !path.ends_with(".component.html")
+        }
         _ => false,
     }
 }

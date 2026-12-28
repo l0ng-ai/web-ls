@@ -54,3 +54,16 @@ fn astro() {
         {[1].map((x) => { return <li>{x < 2}</li> })}<style>a { b: c }</style><script>if (a < b) {}</script></html>\n",
     );
 }
+
+#[test]
+fn angular() {
+    check_parts(
+        "/p/a.component.html",
+        "<!-- é --><p *ngIf=\"a | async as b; else c\" [x]=\"{ a: (b | date: 'é') }\" (keyup.enter)=\"d = $event; \
+        f()\" #r>{{ a ? b : c | slice: 0:(e | x) }}</p>\n<ng-template #c let-i=\"index\"><li *ngFor=\"let q of qs; \
+        trackBy: t; index as i\" title=\"a {{ q }} b\" [(m)]=\"n\">{{ i }}</li></ng-template>\n@if (a; as z) { {{ z }} \
+        } @else if (b) { x@y.z } @else { <br> }\n@for (u of us; track u.id; let k = $index, l = $last) { {{ k }} } \
+        @empty { 0 }\n@switch (s) { @case (1) { a } @default { b } }\n@let v = a['x'] || b; @defer (when v) { {{ v }} } \
+        @placeholder { }\n",
+    );
+}

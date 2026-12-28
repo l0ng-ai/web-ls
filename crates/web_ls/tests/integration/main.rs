@@ -1,3 +1,4 @@
+mod angular_test;
 mod astro_test;
 mod harness;
 #[path = "../../../tsrs_lsp/tests/integration/lsptestutil.rs"]

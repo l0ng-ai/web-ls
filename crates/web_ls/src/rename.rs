@@ -26,8 +26,10 @@ fn adjust_file<'e>(
     let Some(path) = crate::path_of(uri) else {
         return;
     };
-    let is_vue = match path.rsplit_once('.') {
+    // Whether the template's names are written as properties of the component.
+    let has_context = match path.rsplit_once('.') {
         Some((_, "vue")) => true,
+        Some((stem, "html")) if stem.ends_with(".component") => true,
         Some((_, "svelte" | "astro")) => false,
         _ => return,
     };
@@ -35,8 +37,9 @@ fn adjust_file<'e>(
         return;
     };
     for edit in edits {
-        if is_vue {
+        if has_context {
             hyphenate(&document, edit);
+            shorthand_property(&document, edit);
         } else {
             shorthand_attribute(&document, edit);
         }
@@ -68,6 +71,44 @@ fn hyphenate(document: &Document, edit: &mut lsproto::TextEdit) {
         }
     }
     edit.new_text = text;
+}
+
+/// `{ name }` in a template, where the translated code has a longer form.
+fn shorthand_property(document: &Document, edit: &mut lsproto::TextEdit) {
+    let (start, end) = offsets(document, edit.range);
+    let text = &*document.text;
+    let old = &text[start..end];
+    let is_name = |name: &str| name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'));
+    if !is_name(old) || !is_name(&edit.new_text) {
+        return;
+    }
+    let (before, after) = (text[..start].trim_end(), text[end..].trim_start());
+    if !before.ends_with(['{', ',']) || !after.starts_with(['}', ',']) {
+        return;
+    }
+    // Scripts are not translated.
+    let in_script =
+        before.rfind("<script").is_some_and(|script| !before[script..].contains("</script"));
+    // The bracket around the name is of an object, not of a call, an array or an interpolation.
+    let mut depth = 0;
+    let open = before.bytes().rposition(|byte| match byte {
+        b')' | b']' | b'}' => {
+            depth += 1;
+            false
+        }
+        b'(' | b'[' | b'{' if depth > 0 => {
+            depth -= 1;
+            false
+        }
+        b'(' | b'[' | b'{' => true,
+        _ => false,
+    });
+    let is_object = open.is_some_and(|open| {
+        before[open..].starts_with('{') && !before[..open].ends_with(['{', '$'])
+    });
+    if is_object && !in_script {
+        edit.new_text = format!("{old}: {}", edit.new_text);
+    }
 }
 
 /// The attribute `{name}` is short for `name={name}`, not a property of an object.

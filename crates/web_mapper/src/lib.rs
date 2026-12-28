@@ -3,6 +3,7 @@
 //! These are content mappers (`tsrs_contentmapper`) that work inside the process: no process to start and no text to
 //! send. A project that configures a mapper for a file extension gets that one instead.
 
+mod angular;
 mod astro;
 mod code;
 mod expression;
@@ -42,10 +43,11 @@ struct Language {
     generate: fn(&str, &str) -> Output,
 }
 
-const LANGUAGES: [Language; 3] = [
+const LANGUAGES: [Language; 4] = [
     Language { extension: ".vue", generate: vue::generate },
     Language { extension: ".svelte", generate: svelte::generate },
     Language { extension: ".astro", generate: astro::generate },
+    Language { extension: ".component.html", generate: angular::generate },
 ];
 
 /// The mappers this crate has.
