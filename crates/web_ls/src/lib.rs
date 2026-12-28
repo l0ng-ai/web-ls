@@ -219,6 +219,18 @@ impl Extension for WebExtension {
         {
             options.code_action_kinds.get_or_insert_default().extend(web_refactor::KINDS);
         }
+        // Renaming a component updates its imports, like renaming a script.
+        if let Some(registration) = capabilities
+            .workspace
+            .as_mut()
+            .and_then(|workspace| workspace.file_operations.as_mut())
+            .and_then(|operations| operations.will_rename.as_mut())
+            && let Some(filter) = registration.filters.first().cloned()
+        {
+            let glob = "**/*.{vue,svelte,astro}".to_string();
+            let pattern = lsproto::FileOperationPattern { glob, ..filter.pattern };
+            registration.filters.push(lsproto::FileOperationFilter { pattern, ..filter });
+        }
         capabilities.color_provider = Json::from_json(&Value::Bool(true)).ok();
     }
 

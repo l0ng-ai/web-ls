@@ -8,6 +8,7 @@ mod extract_function;
 mod extract_variable;
 mod inline_variable;
 mod move_to_file;
+mod narrowing;
 mod quick_fixes;
 mod signature;
 
@@ -277,6 +278,22 @@ pub(crate) fn indentation_at(text: &str, position: u32) -> &str {
     &line[..line.find(|c: char| c != ' ' && c != '\t').unwrap_or(line.len())]
 }
 
+/// Whether the parent of the node takes a member of it, calls it or says more about its type.
+pub(crate) fn is_operand(node: P<Node>) -> bool {
+    node.parent().is_some_and(|parent| {
+        matches!(
+            parent.kind(),
+            Kind::PropertyAccessExpression
+                | Kind::ElementAccessExpression
+                | Kind::CallExpression
+                | Kind::NewExpression
+                | Kind::NonNullExpression
+                | Kind::AsExpression
+                | Kind::SatisfiesExpression
+        ) && parent.expression() == Some(node)
+    })
+}
+
 pub(crate) fn line_start(text: &str, position: u32) -> u32 {
     text[..position as usize].rfind(['\n', '\r']).map_or(0, |i| i as u32 + 1)
 }
@@ -300,6 +317,16 @@ pub(crate) fn removal_range(node: P<Node>, file: P<SourceFile>) -> TextRange {
         return TextRange::new(line, end + blank as u32 + new_line);
     }
     TextRange::new(start, end)
+}
+
+/// Whether a comment above the line hides its problems, which would show up again anywhere else.
+pub(crate) fn is_suppressed(text: &str, position: u32) -> bool {
+    let line = line_start(text, position) as usize;
+    text[..line]
+        .trim_end()
+        .rsplit('\n')
+        .next()
+        .is_some_and(|above| above.contains("@ts-ignore") || above.contains("@ts-expect-error"))
 }
 
 /// The range that removes an element of a comma-separated list with one of its commas.
@@ -341,5 +368,13 @@ pub(crate) fn indentation_unit(text: &str) -> &str {
 }
 
 pub(crate) fn is_script_with_types(file: P<SourceFile>) -> bool {
+    if file.is_content_mapped() {
+        // The generated code is always TypeScript, the component's own only with `<script lang="ts">`.
+        return file.file_name().rsplit('.').next() == Some("astro")
+            || file.original_text().split("<script").skip(1).any(|tag| {
+                let attributes = tag.split('>').next().unwrap_or("");
+                ["lang=\"ts", "lang='ts", "lang=ts"].iter().any(|lang| attributes.contains(lang))
+            });
+    }
     [".ts", ".tsx", ".mts", ".cts"].iter().any(|extension| file.file_name().ends_with(extension))
 }

@@ -9,8 +9,8 @@ use crate::extract_function::printed_type;
 use crate::inline_variable::{has_effects, value_symbol};
 use crate::{
     Edit, Refactoring, Selection, after_modifiers, end_of, indentation_at, indentation_unit,
-    is_in_statement_list, is_script_with_types, line_start, list_element_range, new_line_of,
-    removal_range, start_of, text_of,
+    is_in_statement_list, is_operand, is_script_with_types, line_start, list_element_range,
+    new_line_of, removal_range, start_of, text_of,
 };
 
 /// A fix's title and edits.
@@ -276,7 +276,7 @@ impl Problem<'_> {
         let Some(parent) = node.parent() else {
             return fixes;
         };
-        let is_target = parent.expression() == Some(node);
+        let is_target = is_operand(node);
         let chain = match parent.kind() {
             Kind::PropertyAccessExpression if is_target => {
                 let dot = tsrs_scanner::skip_trivia(self.text(), self.end);

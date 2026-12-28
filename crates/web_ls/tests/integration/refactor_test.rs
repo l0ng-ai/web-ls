@@ -351,3 +351,237 @@ fn move_declaration_to_new_file() {
         ]))
     );
 }
+
+/// Extractions that would leave the code with problems it did not have.
+#[test]
+fn extract_keeps_what_types_rely_on() {
+    let user = "interface User { name?: string; age: number }\ninterface Box<T> { value: T; size: number }\ndeclare const user: User;\n";
+    for (title, code, is_offered) in [
+        // Conditions that the code after them relies on.
+        ("Extract to constant", "if (/*<*/user.name/*>*/) user.name.length;\n", false),
+        ("Extract to constant", "user.name && f(/*<*/user.name/*>*/);\n", false),
+        ("Extract to constant", "if (/*<*/user.name/*>*/?.length) user.name.length;\n", false),
+        ("Extract to constant", "if (/*<*/user.age > 1/*>*/) user.name;\n", true),
+        ("Extract to constant", "if (typeof user === /*<*/'object'/*>*/) user.age;\n", false),
+        (
+            "Extract to function",
+            "function g() { if (user.name) { f(/*<*/user.name.length/*>*/); } }\n",
+            false,
+        ),
+        (
+            "Extract to function",
+            "let m: User | undefined;\nfunction g() { if (m) { /*<*/f(m.age);/*>*/ } }\n",
+            false,
+        ),
+        (
+            "Extract to constant",
+            "let u: User | undefined;\nu = g();\nif (/*<*/!u/*>*/) {} else u.age;\n",
+            false,
+        ),
+        (
+            "Extract to constant",
+            "function g(u?: User) { if (/*<*/u !== undefined/*>*/) u.age; }\n",
+            true,
+        ),
+        // Types that come from the call around them, and values that do not exist.
+        ("Extract to constant", "pipe(/*<*/map((x) => x.a)/*>*/);\n", false),
+        ("Extract to constant", "/*<*/fail()/*>*/;\n", false),
+        ("Extract to function", "function g() { /*<*/fail();/*>*/ }\n", false),
+        ("Extract to function", "function g() { /*<*/throw 1;/*>*/ }\n", false),
+        (
+            "Extract to function",
+            "function g() { let a: number; /*<*/a = 1;/*>*/ return a; }\n",
+            false,
+        ),
+        // Names that mean nothing outside.
+        ("Extract to function", "function g<T>(a: Box<T>) { return /*<*/a.size/*>*/; }\n", false),
+        ("Extract to function", "class A { b; constructor(b) { /*<*/this.b = b;/*>*/ } }\n", false),
+        (
+            "Extract to method",
+            "class A extends B { constructor() { /*<*/super();/*>*/ } }\n",
+            false,
+        ),
+        ("Extract to function", "function g(a: User) { return /*<*/a.age + 1/*>*/; }\n", true),
+    ] {
+        let source = format!(
+            "{user}declare function fail(): never;\ndeclare function f(a: unknown): void;\ndeclare function \
+             pipe<A, B>(a: (x: A) => B): B;\ndeclare function map<A, B>(a: (x: A) => B): (x: A) => B;\n{code}"
+        );
+        let result = refactor("a.ts", &source, "refactor.extract", title);
+        assert_eq!(result.is_some(), is_offered, "{title}: {code}{result:?}");
+    }
+    assert_eq!(
+        refactor(
+            "a.ts",
+            "function g() {\n  /*<*/let a: string | null = null;/*>*/\n  a = 'x';\n  return a;\n}\n",
+            "refactor.extract",
+            "Extract to function"
+        )
+        .as_deref(),
+        Some(
+            "function g() {\n  let a: string | null = extracted();\n  a = 'x';\n  return a;\n}\n\nfunction \
+             extracted() {\n  let a: string | null = null;\n  return a;\n}\n"
+        )
+    );
+}
+
+#[test]
+fn move_keeps_modules_working() {
+    let config = |options: &str| format!("{{\"compilerOptions\":{{{options}}}}}");
+    let nodenext = config("\"module\":\"nodenext\"");
+    for (files, expected) in [
+        // Listed exports, types, and what belongs to a component.
+        (
+            vec![(
+                "a.ts",
+                "const mo/*|*/ved = () => 1\nmoved.displayName = 'x'\ntype T = 1\nexport { moved }\nexport type { T }\n",
+            )],
+            vec![
+                (
+                    "a.ts",
+                    "import { moved } from \"./moved\";\ntype T = 1\nexport { moved }\nexport type { T }\n",
+                ),
+                ("moved.ts", "export const moved = () => 1\n\nmoved.displayName = 'x'\n"),
+            ],
+        ),
+        (
+            vec![(
+                "a.ts",
+                "export interface Mo/*|*/ved { a: Other }\nexport interface Other { b: Moved }\n",
+            )],
+            vec![
+                (
+                    "Moved.ts",
+                    "import type { Other } from \"./a\";\n\nexport interface Moved { a: Other }\n",
+                ),
+                (
+                    "a.ts",
+                    "import type { Moved } from \"./Moved\";\nexport interface Other { b: Moved }\n",
+                ),
+            ],
+        ),
+        // Overloads, a name that is taken, and import paths with an extension.
+        (
+            vec![
+                ("tsconfig.json", nodenext.as_str()),
+                ("moved.tsx", "export {}\n"),
+                (
+                    "a.ts",
+                    "export function mo/*|*/ved(a: 1): 1\nexport function moved(a: any) { return a }\nmoved(1)\n",
+                ),
+            ],
+            vec![
+                ("a.ts", "import { moved } from \"./moved1.js\";\nmoved(1)\n"),
+                (
+                    "moved1.ts",
+                    "export function moved(a: 1): 1\n\nexport function moved(a: any) { return a }\n",
+                ),
+            ],
+        ),
+    ] {
+        assert_eq!(
+            refactor_files(&files, "refactor.move", "Move to new file"),
+            Some(owned(&expected))
+        );
+    }
+    // `./a` is the index of a directory here, and the file has no imports to put the new one after.
+    assert_eq!(
+        refactor_files(
+            &[
+                (
+                    "a/a.ts",
+                    "// First.\nconst base = 1\nexport function mo/*|*/ved() { return base }\nmoved()\n"
+                ),
+                ("a/index.ts", "export * from './a'\n"),
+                ("b.ts", "import { moved } from './a'\nmoved()\n"),
+            ],
+            "refactor.move",
+            "Move to new file"
+        ),
+        Some(owned(&[
+            (
+                "a/a.ts",
+                "// First.\nimport { moved } from \"./moved\";\nexport { moved } from \"./moved\";\nexport const base = 1\nmoved()\n",
+            ),
+            (
+                "a/moved.ts",
+                "import { base } from \"./a\";\n\nexport function moved() { return base }\n",
+            ),
+        ]))
+    );
+    // Only the module that declares a variable can assign to it.
+    let source =
+        "export let count = 0\nexport function mo/*|*/ved() { count++ }\nexport const a = 1\n";
+    assert_eq!(refactor_files(&[("a.ts", source)], "refactor.move", "Move to new file"), None);
+    let source = "const a/*|*/b = 1\nconsole.log(ab)\nexport { ab }\n";
+    assert_eq!(refactor("a.ts", source, "refactor.inline", "Inline variable"), None);
+}
+
+/// Moving, extracting and deleting inside of components.
+#[test]
+fn components() {
+    // Only what does not belong to an instance can leave, and nothing can be imported from the component.
+    for (file, source) in [
+        (
+            "A.vue",
+            "<script setup lang=\"ts\">\nconst em/*|*/it = defineEmits<{ a: [] }>()\nemit('a')\n</script>\n",
+        ),
+        (
+            "A.vue",
+            "<script setup lang=\"ts\">\nconst a = 1\nfunction f/*|*/() { return a }\nf()\n</script>\n",
+        ),
+        (
+            "A.svelte",
+            "<script lang=\"ts\">\nfunction f/*|*/() { let a = $state(1); return a }\nf()\n</script>\n",
+        ),
+        ("A.astro", "---\ntype Pro/*|*/ps = { a: 1 }\nconst { a } = Astro.props\n---\n"),
+    ] {
+        let result = refactor_files(&[(file, source)], "refactor.move", "Move to new file");
+        assert_eq!(result, None, "{source}");
+    }
+    // A template can use every import, so Vue components keep theirs.
+    for (file, before, after, extension, kept) in [
+        (
+            "A.vue",
+            "<script setup lang=\"ts\">\n",
+            "</script>\n",
+            "ts",
+            "  import { x } from './x'\n",
+        ),
+        ("A.svelte", "<script>\n", "</script>\n", "js", ""),
+        ("A.astro", "---\n", "---\n", "ts", ""),
+    ] {
+        let source = format!(
+            "{before}  import {{ x }} from './x'\n  function dou/*|*/ble() {{\n    return x * 2\n  }}\n  double()\n{after}"
+        );
+        assert_eq!(
+            refactor_files(
+                &[(file, &source), ("x.ts", "export const x = 1\n")],
+                "refactor.move",
+                "Move to new file"
+            ),
+            Some(owned(&[
+                (
+                    file,
+                    &format!(
+                        "{before}{kept}  import {{ double }} from './double';\n  double()\n{after}"
+                    )
+                ),
+                (
+                    &format!("double.{extension}"),
+                    "import { x } from './x';\n\nexport function double() {\n  return x * 2\n}\n"
+                ),
+            ]))
+        );
+    }
+    let props =
+        "<script setup lang=\"ts\">\nconst props = defineProps<{ a/*|*/?: string }>()\n</script>\n";
+    assert_eq!(refactor("A.vue", props, "refactor.rewrite", "Delete"), None);
+    let extracted = refactor(
+        "A.vue",
+        "<script setup lang=\"ts\">\nfunction f(a: number) { return /*<*/a + 1/*>*/ }\n</script>\n",
+        "refactor.extract",
+        "Extract to function",
+    );
+    assert!(extracted.unwrap().contains("function getValue(a: number)"));
+}

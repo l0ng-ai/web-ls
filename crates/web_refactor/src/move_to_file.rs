@@ -3,16 +3,17 @@
 use std::fmt::Write as _;
 
 use rustc_hash::FxHashSet;
-use tsrs_ast::{self as ast, Kind, Node, SourceFile, Symbol};
+use tsrs_ast::{self as ast, Kind, Node, SourceFile, Symbol, SymbolFlags};
 use tsrs_core::collections::OrderedMap;
-use tsrs_core::{P, tspath};
+use tsrs_core::{ModuleResolutionKind, P, tspath};
 use tsrs_lsproto::CodeActionKind;
 
-use crate::inline_variable::value_symbol;
+use crate::inline_variable::{exported_name, value_symbol};
 use crate::quick_fixes::import_name_range;
 use crate::signature::{is_alias, references};
 use crate::{
-    Edit, Refactoring, Selection, end_of, new_line_of, removal_range, start_of, text_of, walk,
+    Edit, Refactoring, Selection, end_of, is_script_with_types, line_start, new_line_of,
+    removal_range, start_of, text_of, walk,
 };
 
 /// The names imported from one module.
@@ -30,28 +31,59 @@ pub fn move_to_file(selection: &Selection) -> Option<Refactoring> {
     {
         return None;
     }
-    let moved = selected_declarations(selection)?;
+    let mut moved = selected_declarations(selection)?;
+    add_related(file, &mut moved);
+    if moved.len() == file.statements().nodes().iter().filter(|s| !is_import(**s)).count() {
+        return None;
+    }
+    let is_component = file.is_content_mapped();
+    if is_component && !moved.iter().all(|&statement| can_leave_component(statement)) {
+        return None;
+    }
     let is_moved = |node: P<Node>| ast::find_ancestor(node, |n| moved.contains(&n)).is_some();
-    let names: Vec<P<Node>> =
-        moved.iter().flat_map(|&statement| declared_names(statement)).collect();
+    // Overloads have one name.
+    let mut names: Vec<P<Node>> = Vec::new();
+    for name in moved.iter().flat_map(|&statement| declared_names(statement)) {
+        if !names.iter().any(|other| other.text() == name.text()) {
+            names.push(name);
+        }
+    }
     let first_name = names.first()?.text();
 
     let directory = tspath::get_directory_path(file.file_name());
-    let extension = &file.file_name()[file.file_name().rfind('.')?..];
+    // Svelte compiles `name.svelte.ts`.
+    let is_svelte = file.file_name().rsplit('.').nth(1) == Some("svelte");
+    let own_extension = if is_svelte {
+        &file.file_name()[file.file_name().rfind(".svelte.")?..]
+    } else {
+        &file.file_name()[file.file_name().rfind('.')?..]
+    };
+    let extension = match (is_component, is_script_with_types(file)) {
+        (false, _) => own_extension,
+        (true, true) => ".ts",
+        (true, false) => ".js",
+    };
     let mut stem = first_name.to_string();
     let mut suffix = 1;
-    while selection
-        .ls
-        .read_file(&tspath::combine_paths(&directory, &[&format!("{stem}{extension}")]))
-        .is_some()
-    {
+    // An import of `./name` could mean any of them.
+    let is_taken = |stem: &str| {
+        [extension, ".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mts", ".cts", "/index.ts"].iter().any(
+            |extension| {
+                let path = tspath::combine_paths(&directory, &[&format!("{stem}{extension}")]);
+                selection.ls.read_file(&path).is_some()
+            },
+        )
+    };
+    while is_taken(&stem) {
         stem = format!("{first_name}{suffix}");
         suffix += 1;
     }
     let new_file = tspath::combine_paths(&directory, &[&format!("{stem}{extension}")]);
-    let old_stem =
-        file.file_name()[directory.len() + 1..file.file_name().len() - extension.len()].to_string();
-    let suffix = specifier_extension(file);
+    let old_stem = file.file_name()
+        [directory.len() + 1..file.file_name().len() - own_extension.len()]
+        .to_string();
+    let suffix =
+        format!("{}{}", if is_svelte { ".svelte" } else { "" }, specifier_extension(selection));
 
     let text = file.text();
     let new_line = new_line_of(text);
@@ -61,6 +93,38 @@ pub fn move_to_file(selection: &Selection) -> Option<Refactoring> {
     let mut to_export: FxHashSet<P<Node>> = FxHashSet::default();
     let mut used_by_rest: Vec<&'static str> = Vec::new();
     let mut imported_here: OrderedMap<P<Node>, bool> = OrderedMap::default();
+    // `export { name }` and `export default name`.
+    let mut listed: Vec<&'static str> = Vec::new();
+    walk(file.as_node(), &mut |node| {
+        if node.kind() != Kind::Identifier {
+            return;
+        }
+        let is_default = node.parent().is_some_and(|parent| {
+            parent.kind() == Kind::ExportAssignment && parent.expression() == Some(node)
+        });
+        let exported = exported_name(node);
+        if exported == Some(node.text()) {
+            listed.push(node.text());
+        }
+        if !is_default && exported.is_none() {
+            return;
+        }
+        let Some(&name) = names.iter().find(|name| name.text() == node.text()) else {
+            return;
+        };
+        if !used_by_rest.contains(&name.text()) {
+            used_by_rest.push(name.text());
+        }
+        to_export.extend(top_level_statement(name));
+        // A type of this file needs no `type` in the list, an imported one can.
+        let is_marked = ast::find_ancestor(node, |n| {
+            n.is_type_only() && matches!(n.kind(), Kind::ExportSpecifier | Kind::ExportDeclaration)
+        })
+        .is_some();
+        if !is_default && !is_marked && top_level_statement(name).is_some_and(is_type) {
+            edits.push(Edit::insert(start_of(node, file), "type "));
+        }
+    });
     {
         let program = selection.ls.get_program();
         let mut checker = program.get_type_checker_for_file(selection.ctx, file);
@@ -94,22 +158,33 @@ pub fn move_to_file(selection: &Selection) -> Option<Refactoring> {
                 }
                 return;
             }
-            let Some(statement) = top_level_statement(declaration) else {
+            let statement = top_level_statement(declaration).filter(|&statement| {
+                declared_names(statement).iter().any(|name| name.parent() == Some(declaration))
+            });
+            let Some(statement) = statement else {
+                // The type parameters of a component.
+                let is_local = SymbolFlags::TypeParameter | SymbolFlags::Variable;
+                possible &=
+                    !inside || is_moved(declaration) || !symbol.flags().intersects(is_local);
                 return;
             };
-            if !declared_names(statement).iter().any(|name| name.parent() == Some(declaration)) {
-                return;
-            }
+            // Only the module that declares a variable can assign to it.
+            possible &= inside == moved.contains(&statement) || !ast::is_write_access(node);
             if inside && !moved.contains(&statement) && seen.insert((symbol, inside)) {
                 let specifier = format!("./{old_stem}{suffix}");
-                imports.entry(specifier).or_default().named.push(symbol.name().to_string());
+                let name = specifier_of(statement, symbol.name());
+                imports.entry(specifier).or_default().named.push(name);
                 to_export.insert(statement);
             } else if !inside && moved.contains(&statement) && seen.insert((symbol, inside)) {
-                used_by_rest.push(symbol.name());
+                if !used_by_rest.contains(&symbol.name()) {
+                    used_by_rest.push(symbol.name());
+                }
                 to_export.insert(statement);
             }
         });
-        if !possible {
+        // Nothing can be imported from the code of a component.
+        if !possible || is_component && !to_export.iter().all(|statement| moved.contains(statement))
+        {
             return None;
         }
     }
@@ -135,7 +210,15 @@ pub fn move_to_file(selection: &Selection) -> Option<Refactoring> {
         .collect();
     remove_imports(selection, &unused, &mut edits)?;
 
+    // The code of a component can be indented as a whole.
+    let indent = &text[line_start(text, start_of(moved[0], file)) as usize..];
+    let indent = &indent[..indent.len() - indent.trim_start_matches([' ', '\t']).len()];
     let mut content = String::new();
+    let first = file.statements().nodes().first().map_or(0, |&s| start_of(s, file));
+    if text[..first as usize].contains("// @ts-nocheck") {
+        content.push_str("// @ts-nocheck");
+        content.push_str(new_line);
+    }
     for (specifier, names) in &imports {
         write_import(&mut content, names, specifier, quote, new_line);
     }
@@ -153,14 +236,19 @@ pub fn move_to_file(selection: &Selection) -> Option<Refactoring> {
         let _ = write!(
             content,
             "{}{}{}{new_line}",
-            &text[start as usize..own as usize],
+            without_indent(&text[start as usize..own as usize], indent),
             if export { "export " } else { "" },
-            &text[own as usize..end_of(statement) as usize],
+            without_indent(&text[own as usize..end_of(statement) as usize], indent),
         );
         edits.push(Edit::delete(range));
     }
     for &statement in file.statements().nodes() {
-        if to_export.contains(&statement) && !moved.contains(&statement) && !is_exported(statement)
+        let is_listed =
+            || declared_names(statement).iter().all(|name| listed.contains(&name.text()));
+        if to_export.contains(&statement)
+            && !moved.contains(&statement)
+            && !is_exported(statement)
+            && !is_listed()
         {
             edits.push(Edit::insert(start_of(statement, file), "export "));
         }
@@ -178,21 +266,30 @@ pub fn move_to_file(selection: &Selection) -> Option<Refactoring> {
     }
     let mut header = String::new();
     if !used_by_rest.is_empty() {
-        let names = Names {
-            named: used_by_rest.iter().map(|name| (*name).to_string()).collect(),
+        let imported = Names {
+            named: used_by_rest.iter().map(|name| moved_specifier(&names, name)).collect(),
             ..Names::default()
         };
-        write_import(&mut header, &names, &new_specifier, quote, new_line);
+        write_import(&mut header, &imported, &new_specifier, quote, new_line);
     }
     if !reexported.is_empty() {
-        let _ = write!(
-            header,
-            "export {{ {} }} from {quote}{new_specifier}{quote};{new_line}",
-            reexported.join(", ")
-        );
+        let named: Vec<String> =
+            reexported.iter().map(|name| moved_specifier(&names, name)).collect();
+        let (keyword, list) = named_list(&named);
+        let _ =
+            write!(header, "export {keyword}{list} from {quote}{new_specifier}{quote};{new_line}");
     }
     if !header.is_empty() {
-        edits.push(Edit::insert(import_position(file), header));
+        if !indent.is_empty() {
+            let has_import =
+                file.statements().nodes().iter().any(|&statement| is_import(statement));
+            header = header
+                .split_inclusive('\n')
+                .flat_map(|line| if has_import { [indent, line] } else { [line, indent] })
+                .collect();
+        }
+        // Before an `export` that is added at the same place.
+        edits.insert(0, Edit::insert(import_position(file), header));
     }
 
     let title = format!("Move to new file '{stem}{extension}'");
@@ -200,6 +297,100 @@ pub fn move_to_file(selection: &Selection) -> Option<Refactoring> {
     refactoring.other_files = other_files.into_iter().collect();
     refactoring.created = Some((new_file, content));
     Some(refactoring)
+}
+
+/// Types, functions and constants that work in any module, unlike what belongs to an instance of the component.
+fn can_leave_component(statement: P<Node>) -> bool {
+    let is_plain = match statement.kind() {
+        Kind::FunctionDeclaration => true,
+        Kind::VariableStatement => {
+            let list = statement.as_variable_statement().declaration_list;
+            list.as_variable_declaration_list().declarations.nodes().iter().all(|declaration| {
+                declaration.initializer().is_some_and(|initializer| {
+                    ast::is_function_like(initializer) || ast::is_literal_expression(initializer)
+                })
+            }) && ast::is_var_const(list)
+        }
+        _ => is_type(statement),
+    };
+    let mut is_free = is_plain
+        && !is_exported(statement)
+        && declared_names(statement).iter().all(|name| name.text() != "Props");
+    walk(statement, &mut |node| {
+        // Runes and stores, the page, and JSX, which each framework compiles in its own way.
+        is_free &= !(node.kind() == Kind::Identifier
+            && (node.text().starts_with('$') || node.text() == "Astro")
+            || ast::is_jsx_opening_like_element(node)
+            || node.kind() == Kind::JsxFragment);
+    });
+    is_free
+}
+
+fn without_indent(text: &str, indent: &str) -> String {
+    if indent.is_empty() {
+        return text.to_string();
+    }
+    text.split_inclusive('\n').map(|line| line.strip_prefix(indent).unwrap_or(line)).collect()
+}
+
+fn is_import(statement: P<Node>) -> bool {
+    statement.kind() == Kind::ImportDeclaration
+}
+
+fn is_type(statement: P<Node>) -> bool {
+    matches!(statement.kind(), Kind::InterfaceDeclaration | Kind::TypeAliasDeclaration)
+}
+
+/// How an import names what the statement declares.
+fn specifier_of(statement: P<Node>, name: &str) -> String {
+    format!("{}{name}", if is_type(statement) { "type " } else { "" })
+}
+
+fn moved_specifier(names: &[P<Node>], name: &str) -> String {
+    names
+        .iter()
+        .find(|node| node.text() == name)
+        .and_then(|&node| top_level_statement(node))
+        .map_or_else(|| name.to_string(), |statement| specifier_of(statement, name))
+}
+
+/// `type ` for a list of nothing else, and the list in braces.
+fn named_list(named: &[String]) -> (&'static str, String) {
+    let types: Vec<&str> = named.iter().filter_map(|name| name.strip_prefix("type ")).collect();
+    if types.len() == named.len() {
+        ("type ", format!("{{ {} }}", types.join(", ")))
+    } else {
+        ("", format!("{{ {} }}", named.join(", ")))
+    }
+}
+
+/// The overloads of a function, declarations merged with one, and `Component.displayName = "..."` stay together.
+fn add_related(file: P<SourceFile>, moved: &mut Vec<P<Node>>) {
+    let names: Vec<&str> =
+        moved.iter().flat_map(|&s| declared_names(s)).map(|name| name.text()).collect();
+    let is_related = |statement: P<Node>| {
+        if statement.kind() != Kind::ExpressionStatement {
+            let declared = declared_names(statement);
+            return declared.iter().any(|name| names.contains(&name.text())).then_some(());
+        }
+        let expression = statement.expression()?;
+        if expression.kind() != Kind::BinaryExpression {
+            return None;
+        }
+        let binary = expression.as_binary_expression();
+        let is_assignment = binary.operator_token.kind() == Kind::EqualsToken
+            && binary.left.kind() == Kind::PropertyAccessExpression;
+        let object = binary.left.expression().filter(|_| is_assignment)?;
+        (object.kind() == Kind::Identifier && names.contains(&object.text())).then_some(())
+    };
+    let related: Vec<P<Node>> = file
+        .statements()
+        .nodes()
+        .iter()
+        .copied()
+        .filter(|&statement| is_related(statement).is_some())
+        .collect();
+    *moved = related;
 }
 
 fn is_module_syntax(statement: P<Node>) -> bool {
@@ -312,12 +503,22 @@ fn write_import(out: &mut String, names: &Names, specifier: &str, quote: char, n
     }
     let mut parts = Vec::new();
     parts.extend(names.default.clone());
+    let mut keyword = "";
     if !names.named.is_empty() {
-        parts.push(format!("{{ {} }}", names.named.join(", ")));
+        let (kind, list) = named_list(&names.named);
+        if parts.is_empty() {
+            keyword = kind;
+            parts.push(list);
+        } else {
+            parts.push(format!("{{ {} }}", names.named.join(", ")));
+        }
     }
     if !parts.is_empty() {
-        let _ =
-            write!(out, "import {} from {quote}{specifier}{quote};{new_line}", parts.join(", "));
+        let _ = write!(
+            out,
+            "import {keyword}{} from {quote}{specifier}{quote};{new_line}",
+            parts.join(", ")
+        );
     }
 }
 
@@ -384,7 +585,8 @@ fn update_importers(
         else {
             // Uses of the imported name follow its import; `ns.name` and re-exports do not have one.
             let parent = reference.parent()?;
-            if matches!(parent.kind(), Kind::ExportSpecifier)
+            // `const { name } = await import("...")`
+            if matches!(parent.kind(), Kind::ExportSpecifier | Kind::BindingElement)
                 || parent.kind() == Kind::PropertyAccessExpression
                     && parent.name() == Some(reference)
                 || parent.kind() == Kind::QualifiedName
@@ -398,10 +600,18 @@ fn update_importers(
         let (directory, last) = specifier.rsplit_once('/')?;
         let extension = last.strip_prefix(old_stem);
         let element = ast::find_ancestor(reference, |n| n.kind() == Kind::ImportSpecifier);
+        // `./name` can also be the index of a directory, which passes the name on.
+        if !is_module(selection, specifier_node) {
+            return Some(false);
+        }
         match (extension, element) {
             (Some(extension), Some(element))
                 if extension.is_empty() || extension.starts_with('.') =>
             {
+                // A class is found by its name and by its constructor.
+                if found.iter().any(|&(_, _, other, _)| other == element) {
+                    continue;
+                }
                 found.push((file, import, element, format!("{directory}/{new_stem}{extension}")));
             }
             _ => return Some(false),
@@ -450,6 +660,18 @@ fn update_importers(
     Some(true)
 }
 
+/// Whether the import's path leads to the selection's file.
+fn is_module(selection: &Selection, specifier: P<Node>) -> bool {
+    let Some(file) = ast::get_source_file_of_node(specifier) else {
+        return false;
+    };
+    let program = selection.ls.get_program();
+    let mut checker = program.get_type_checker_for_file(selection.ctx, file);
+    checker
+        .get_symbol_at_location_exported(specifier)
+        .is_some_and(|module| module.declarations().contains(&selection.file.as_node()))
+}
+
 /// After the last import, or at the start.
 fn import_position(file: P<SourceFile>) -> u32 {
     let last = file
@@ -468,7 +690,12 @@ fn import_position(file: P<SourceFile>) -> u32 {
 }
 
 /// The extension the file's relative imports are written with, such as `.js`.
-fn specifier_extension(file: P<SourceFile>) -> &'static str {
+fn specifier_extension(selection: &Selection) -> &'static str {
+    let is_required = matches!(
+        selection.ls.get_program().options().get_module_resolution_kind(),
+        ModuleResolutionKind::NODE16 | ModuleResolutionKind::NODE_NEXT
+    );
+    let file = selection.file;
     file.statements()
         .nodes()
         .iter()
@@ -480,7 +707,12 @@ fn specifier_extension(file: P<SourceFile>) -> &'static str {
                 .into_iter()
                 .find(|extension| specifier.ends_with(extension))
         })
-        .unwrap_or("")
+        .unwrap_or(match file.file_name().rsplit('.').next() {
+            Some("mts" | "mjs") if is_required => ".mjs",
+            Some("cts" | "cjs") if is_required => ".cjs",
+            _ if is_required => ".js",
+            _ => "",
+        })
 }
 
 fn quote_of(file: P<SourceFile>) -> char {

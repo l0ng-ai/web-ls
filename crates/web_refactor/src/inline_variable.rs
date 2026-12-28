@@ -63,6 +63,8 @@ pub fn inline_variable(selection: &Selection) -> Option<Refactoring> {
             return;
         }
         let text = node.text();
+        // `export { name }`
+        possible &= text != name.text() || exported_name(node).is_none();
         if text == name.text() && value_symbol(&mut checker, node) == Some(symbol) {
             references.push(node);
         } else if let Some(&captured) = captured.get(text)
@@ -165,6 +167,16 @@ pub fn inline_variable(selection: &Selection) -> Option<Refactoring> {
         CodeActionKind::REFACTOR_INLINE,
         edits,
     ))
+}
+
+/// The name that `export { variable as name }` gives the variable, for the identifier `variable`.
+pub fn exported_name(variable: P<Node>) -> Option<&'static str> {
+    let specifier = variable.parent().filter(|parent| parent.kind() == Kind::ExportSpecifier)?;
+    let list = ast::find_ancestor(specifier, |node| node.kind() == Kind::ExportDeclaration)?;
+    let name = specifier.name()?;
+    (specifier.property_name().unwrap_or(name) == variable
+        && list.as_export_declaration().module_specifier.is_none())
+    .then(|| name.text())
 }
 
 /// The symbol an identifier refers to; for `{ a }` that is the variable, not the property.
@@ -350,14 +362,14 @@ fn needs_parentheses(initializer: P<Node>, reference: P<Node>) -> bool {
     // `a?.b` in `(a?.b).c` would extend the chain, and `new (f())()` is not `new f()()`.
     if is_primary {
         let in_chain = initializer.flags().intersects(ast::NodeFlags::OptionalChain)
-            && parent.expression() == Some(reference)
             && matches!(
                 parent.kind(),
                 Kind::PropertyAccessExpression
                     | Kind::ElementAccessExpression
                     | Kind::CallExpression
                     | Kind::NonNullExpression
-            );
+            )
+            && parent.expression() == Some(reference);
         let constructed = parent.kind() == Kind::NewExpression
             && parent.expression() == Some(reference)
             && initializer.kind() != Kind::Identifier;

@@ -59,6 +59,10 @@ pub fn delete_unused(selection: &Selection) -> Option<Refactoring> {
     if !is_in_statement_list(target) && !is_member {
         return None;
     }
+    // The props of a component are used through types that do not lead back here.
+    if file.is_content_mapped() && target.kind() == Kind::PropertySignature {
+        return None;
+    }
     // Uses inside the declaration, such as a recursive call, go with it.
     let is_used = references(selection, name)?.into_iter().any(|reference| {
         reference != name && ast::find_ancestor(reference, |node| node == target).is_none()

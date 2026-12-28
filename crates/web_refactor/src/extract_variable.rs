@@ -2,13 +2,15 @@
 
 use rustc_hash::FxHashSet;
 use tsrs_ast::{self as ast, Kind, Node, NodeFlags};
+use tsrs_checker::TypeFlags;
 use tsrs_core::{P, TextRange};
 use tsrs_ls::lsutil::utilities::probably_uses_semicolons;
 use tsrs_lsproto::CodeActionKind;
 
+use crate::narrowing::{is_inferred_from_call, is_narrowed_inside, narrows_later};
 use crate::{
     Edit, Refactoring, Selection, end_of, indentation_at, indentation_unit, is_in_statement_list,
-    line_start, new_line_of, start_of, text_of, walk,
+    is_suppressed, line_start, new_line_of, start_of, text_of, walk,
 };
 
 /// Where the declaration goes.
@@ -27,7 +29,42 @@ pub fn extract_variable(selection: &Selection) -> Option<Refactoring> {
     if !is_extractable(expression) {
         return None;
     }
+    // There is no value in the result of `redirect()`, and code after it would seem to run.
+    let flags = {
+        let program = selection.ls.get_program();
+        let mut checker = program.get_type_checker_for_file(selection.ctx, file);
+        checker.get_type_at_location(expression).flags()
+    };
+    // In `a[key]`, TypeScript relates a generic key to `a` only where it is written.
+    let is_generic_key = flags.intersects(TypeFlags::Instantiable)
+        && expression.parent().is_some_and(|parent| parent.kind() == Kind::ElementAccessExpression);
+    if flags.intersects(TypeFlags::Never | TypeFlags::Void) || is_generic_key {
+        return None;
+    }
     let place = find_place(expression)?;
+    // `typeof a === "string"` says something about `a` only in this form.
+    let compares_type = expression.parent().is_some_and(|parent| {
+        parent.kind() == Kind::BinaryExpression && {
+            let binary = parent.as_binary_expression();
+            [binary.left, binary.right.get()]
+                .iter()
+                .any(|side| side.kind() == Kind::TypeOfExpression)
+        }
+    });
+    if compares_type || is_suppressed(file.text(), start_of(expression, file)) {
+        return None;
+    }
+    {
+        let (Place::Before(anchor) | Place::Statement(anchor) | Place::ArrowBody(anchor)) = place;
+        let program = selection.ls.get_program();
+        let mut checker = program.get_type_checker_for_file(selection.ctx, file);
+        if narrows_later(&mut checker, file, expression, true)
+            || is_narrowed_inside(&mut checker, expression, anchor)
+            || is_inferred_from_call(&mut checker, expression)
+        {
+            return None;
+        }
+    }
     let anchor = match place {
         Place::Before(node) | Place::Statement(node) | Place::ArrowBody(node) => node,
     };

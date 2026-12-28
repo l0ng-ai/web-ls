@@ -5,8 +5,8 @@ use tsrs_core::P;
 use tsrs_lsproto::CodeActionKind;
 
 use crate::{
-    Edit, Refactoring, Selection, end_of, indentation_at, indentation_unit, new_line_of, start_of,
-    text_of, walk,
+    Edit, Refactoring, Selection, end_of, indentation_at, indentation_unit, is_operand,
+    new_line_of, start_of, text_of, walk,
 };
 
 pub fn conversions(selection: &Selection) -> Vec<Refactoring> {
@@ -219,8 +219,7 @@ fn to_arrow(selection: &Selection, token: P<Node>) -> Conversion {
     let mut arrow = format!("{}{} => {}", &head[..keyword], after.trim(), text_of(body, file));
     if function.parent().is_some_and(|parent| {
         matches!(parent.kind(), Kind::BinaryExpression | Kind::ConditionalExpression)
-            || parent.expression() == Some(function)
-                && parent.kind() != Kind::ParenthesizedExpression
+            || is_operand(function)
     }) {
         arrow = format!("({arrow})");
     }
