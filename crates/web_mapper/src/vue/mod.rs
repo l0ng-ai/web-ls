@@ -15,24 +15,17 @@ mod template;
 use std::fmt::Write as _;
 
 use memchr::memmem;
-use tsrs_ast::{self as ast, Kind as SyntaxKind, SourceFileParseOptions};
-use tsrs_core::arena::Region;
+use tsrs_ast::Kind as SyntaxKind;
 use tsrs_core::{ScriptKind, tspath};
 use tsrs_spanmap::{Feature, Kind};
 
 use crate::code::{Code, Edit, LINK, Piece, Span};
 use crate::expression::{camelize, capitalize, is_identifier, quoted};
 use crate::scope::free_names;
+use crate::{Output, with_syntax_tree};
 use markup::Generator;
 use script::{Blocks, Script};
 use template::Element;
-
-pub struct Output {
-    pub code: Code,
-    pub extension: &'static str,
-    /// Whether the component is written in TypeScript, so that its types are checked.
-    pub is_checked: bool,
-}
 
 /// What precedes a name of the component.
 const CONTEXT: &str = "__VLS_ctx.";
@@ -88,25 +81,9 @@ pub fn generate(file_name: &str, source: &str) -> Output {
 
     let extension = if matches!(lang, "tsx" | "jsx") { ".tsx" } else { ".ts" };
     let script_kind = if extension == ".tsx" { ScriptKind::TSX } else { ScriptKind::TS };
-    let virtual_name = format!("{file_name}{extension}");
-    let Generator { mut code, expressions, tags, .. } = generator;
+    let Generator { code, expressions, tags, .. } = generator;
 
-    // The tree is only needed here: it is freed with the region.
-    let region = Region::new(code.text.len() * 8);
-    let edits = {
-        let _scope = region.enter();
-        let file = tsrs_parser::parse_source_file(
-            SourceFileParseOptions {
-                path: tspath::to_path(&virtual_name, "/", true),
-                file_name: virtual_name,
-                ..Default::default()
-            },
-            &code.text,
-            script_kind,
-        );
-        let text_index = file.text_index.get();
-        region.on_free(Box::new(move || ast::unregister_source_text(text_index)));
-
+    let edits = with_syntax_tree(file_name, &code.text, extension, script_kind, |file| {
         let mut script =
             Script::analyze(file, &code, normal, setup, scripts.generic(source).is_some());
         let mut edits = Vec::new();
@@ -118,7 +95,7 @@ pub fn generate(file_name: &str, source: &str) -> Output {
             links_text.push(Piece::Source {
                 text: text.to_string(),
                 span,
-                kind: Kind::VERBATIM,
+                kind: if span.text(source) == text { Kind::VERBATIM } else { Kind::ALIAS },
                 features: LINK,
             });
             links_text.push(Piece::Text(close.to_string()));
@@ -177,18 +154,15 @@ pub fn generate(file_name: &str, source: &str) -> Output {
             });
             let pieces = if let Some(own) = own {
                 let is_same = own == text;
-                if is_same && let Some(close) = tag.close {
-                    link(text, close, false);
+                if let Some(close) = tag.close {
+                    link(own, close, false);
                 }
                 vec![Piece::Source {
                     text: own.clone(),
                     span: tag.span,
                     kind: if is_same { Kind::VERBATIM } else { Kind::ALIAS },
-                    features: if is_same {
-                        Feature::All
-                    } else {
-                        Feature::All.difference(Feature::Rename)
-                    },
+                    // The language server writes a new name in the same form.
+                    features: Feature::All,
                 }]
             } else if capitalize(&camel) == own_name(file_name) {
                 vec![Piece::Text("{} as __VLS_Component".to_string())]
@@ -216,13 +190,12 @@ pub fn generate(file_name: &str, source: &str) -> Output {
         }
         edits.extend(script.edits);
         edits
-    };
-    drop(region);
-    code = code.edited(edits);
-    if code.is_empty() {
-        code.push("export {};\n");
+    });
+    Output {
+        code: code.edited(edits),
+        extension,
+        is_checked: matches!(lang, "ts" | "tsx") || lang.is_empty(),
     }
-    Output { code, extension, is_checked: matches!(lang, "ts" | "tsx") || lang.is_empty() }
 }
 
 /// The name a file's own component has in its template.

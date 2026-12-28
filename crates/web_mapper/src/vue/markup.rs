@@ -4,7 +4,7 @@ use tsrs_spanmap::{Feature, Kind};
 
 use super::template::{Attribute, Element, Node};
 use crate::code::{Code, Span};
-use crate::expression::{camelize, capitalize, closers, is_identifier, quoted};
+use crate::expression::{camelize, capitalize, closers, is_identifier};
 
 /// Generated text to look for names of the component in.
 #[derive(Clone, Copy, Debug)]
@@ -430,22 +430,10 @@ impl<'a> Generator<'a> {
             self.code.push(&format!(" = __VLS_slot({component}, "));
             match argument {
                 Some(argument) if argument.is_dynamic => self.expression(argument.span),
-                Some(argument) => self.string(argument.text, argument.span),
+                Some(argument) => self.code.string(argument.text, argument.span),
                 None => self.code.push("\"default\""),
             }
             self.code.push(");\n");
-        }
-    }
-
-    /// Writes a string that is `span` in the source.
-    fn string(&mut self, text: &str, span: Span) {
-        let is_plain = !text.contains(['"', '\\', '\n', '\r']);
-        if is_plain {
-            self.code.push("\"");
-            self.code.mapped(text, span, Kind::VERBATIM, Feature::All);
-            self.code.push("\"");
-        } else {
-            self.code.mapped(&quoted(text), span, Kind::ATOM, Feature::None);
         }
     }
 
@@ -493,7 +481,7 @@ impl<'a> Generator<'a> {
             self.property_name(&name, span);
             self.code.push(": ");
             match (&directive, attribute.value) {
-                (Directive::Static, Some(value)) => self.string(value.text(source), value),
+                (Directive::Static, Some(value)) => self.code.string(value.text(source), value),
                 (Directive::Static, None) if form == Form::Native => self.code.push("{} as any"),
                 (Directive::Static, None) => self.code.push("true"),
                 (Directive::On(_), Some(value)) => self.handler(value),
@@ -522,11 +510,13 @@ impl<'a> Generator<'a> {
     }
 
     fn property_name(&mut self, name: &str, span: Span) {
-        let is_same = span.text(self.source) == name;
-        let (kind, features) = if is_same {
+        let written = span.text(self.source);
+        let (kind, features) = if written == name {
             (Kind::VERBATIM, Feature::All)
+        } else if camelize(written) == name {
+            // The language server writes a new name in the same form.
+            (Kind::ALIAS, Feature::All)
         } else {
-            // An edit would write the name in the wrong form.
             (Kind::ALIAS, Feature::All.difference(Feature::Rename))
         };
         let quote = if is_identifier(name) { "" } else { "\"" };

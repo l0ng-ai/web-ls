@@ -2,6 +2,8 @@ use tsrs_lsproto::{self as lsproto, Method};
 
 use crate::harness::Project;
 
+pub const CONFIG: &str = r#"{"compilerOptions":{"lib":["es2020","dom"],"strict":true,"module":"esnext","moduleResolution":"bundler"}}"#;
+
 const VUE: (&str, &str) = ("node_modules/vue/index.d.ts", include_str!("vue.d.ts"));
 const CHILD: &str = "<script setup lang=\"ts\">
 const { title, size = 1 } = defineProps<{ title: string; size?: number }>()
@@ -14,15 +16,17 @@ emit
 ";
 
 fn project(files: &[(&str, &str)]) -> Project {
-    let config = r#"{"compilerOptions":{"lib":["es2020","dom"],"strict":true,"module":"esnext","moduleResolution":"bundler"}}"#;
-    let mut all = vec![VUE, ("tsconfig.json", config)];
+    let mut all = vec![VUE, ("tsconfig.json", CONFIG)];
     all.extend_from_slice(files);
     Project::new(&all)
 }
 
-/// The problems in the file with the cursor, as the source they mark and the code.
 fn problems(files: &[(&str, &str)]) -> Vec<String> {
-    let project = project(files);
+    errors(project(files))
+}
+
+/// The problems in the file with the cursor, as the source they mark and the code.
+pub fn errors(project: Project) -> Vec<String> {
     let report: lsproto::RelatedFullDocumentDiagnosticReport =
         project.typed(Method::TEXT_DOCUMENT_DIAGNOSTIC, "");
     let result = report
@@ -166,6 +170,47 @@ fn names_connect_script_and_template() {
         .replace("count =", "total =")
         .replace("count.value", "total.value")
         .replace("${count}", "${total}");
+    assert_eq!(project.apply(edit), [("App.vue".to_string(), expected)]);
+    project.close();
+}
+
+#[test]
+fn rename_keeps_kebab_case() {
+    let files = [
+        (
+            "MyItem.vue",
+            "<script setup lang=\"ts\">\ndefineProps<{ my/*|*/Title: string }>()\n</script>\n<template>{{ myTitle \
+             }}</template>\n",
+        ),
+        (
+            "App.vue",
+            "<script setup lang=\"ts\">\nimport MyItem from './MyItem.vue'\n</script>\n<template>\n<my-item \
+             my-title=\"a\"></my-item><MyItem :myTitle=\"'a'\" />\n</template>\n",
+        ),
+    ];
+    let project = project(&files);
+    let edit: lsproto::WorkspaceEdit =
+        project.typed(Method::TEXT_DOCUMENT_RENAME, r#","newName":"newName""#);
+    let mut expected: Vec<(String, String)> = files
+        .iter()
+        .map(|(name, text)| {
+            let text = text.replace("/*|*/", "").replace("myTitle", "newName");
+            ((*name).to_string(), text.replace("my-title", "new-name"))
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(project.apply(edit), expected);
+    project.close();
+
+    let app = files[1].1.replace("import MyItem", "import My/*|*/Item");
+    let project = super::vue_test::project(&[("App.vue", &app), ("MyItem.vue", CHILD)]);
+    let edit: lsproto::WorkspaceEdit =
+        project.typed(Method::TEXT_DOCUMENT_RENAME, r#","newName":"OtherName""#);
+    let expected = app
+        .replace("/*|*/", "")
+        .replace("import MyItem", "import OtherName")
+        .replace("<MyItem", "<OtherName")
+        .replace("my-item", "other-name");
     assert_eq!(project.apply(edit), [("App.vue".to_string(), expected)]);
     project.close();
 }

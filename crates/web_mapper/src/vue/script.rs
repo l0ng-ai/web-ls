@@ -11,7 +11,9 @@ use tsrs_spanmap::{Feature, Kind as MapKind};
 use super::property_key;
 use super::template::Element;
 use crate::code::{Code, Edit, Piece, Span};
+use crate::export_name;
 use crate::expression::quoted;
+use crate::scope::declared_names;
 
 /// The script blocks of a file.
 pub struct Blocks<'a> {
@@ -44,16 +46,6 @@ impl<'a> Blocks<'a> {
 }
 
 type Range = (u32, u32);
-
-/// The name of the component's variable: going to an imported component goes there, which is its file.
-fn export_name() -> Piece {
-    Piece::Source {
-        text: "__VLS_export".to_string(),
-        span: Span { start: 0, end: 0 },
-        kind: MapKind::ATOM,
-        features: Feature::Definition | Feature::TypeDefinition,
-    }
-}
 
 #[derive(Default)]
 pub struct Script {
@@ -150,58 +142,8 @@ impl Script {
         self.edits.push(Edit { start, end, pieces: vec![Piece::Text(name.to_string())] });
     }
 
-    fn declare_name(&mut self, name: Option<P<Node>>) {
-        let Some(name) = name else {
-            return;
-        };
-        match name.kind() {
-            Kind::Identifier => self.bindings.push(name.text()),
-            Kind::ObjectBindingPattern | Kind::ArrayBindingPattern => {
-                for element in name.elements() {
-                    if element.kind() == Kind::BindingElement {
-                        self.declare_name(element.name());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
     fn declare(&mut self, statement: P<Node>) {
-        match statement.kind() {
-            Kind::VariableStatement => {
-                let list = statement.as_variable_statement().declaration_list;
-                for declaration in list.as_variable_declaration_list().declarations.nodes() {
-                    self.declare_name(declaration.name());
-                }
-            }
-            Kind::FunctionDeclaration | Kind::ClassDeclaration | Kind::EnumDeclaration => {
-                self.declare_name(statement.name());
-            }
-            Kind::ImportDeclaration => {
-                let Some(clause) = statement.as_import_declaration().import_clause else {
-                    return;
-                };
-                if clause.is_type_only() {
-                    return;
-                }
-                let clause = clause.as_import_clause();
-                self.declare_name(clause.name);
-                let Some(bindings) = clause.named_bindings else {
-                    return;
-                };
-                if bindings.kind() == Kind::NamespaceImport {
-                    self.declare_name(bindings.name());
-                } else {
-                    for element in bindings.elements() {
-                        if !element.is_type_only() {
-                            self.declare_name(element.name());
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+        declared_names(statement, &mut |name| self.bindings.push(name.text()));
     }
 
     /// `export default { ... }` of a component without `<script setup>`.

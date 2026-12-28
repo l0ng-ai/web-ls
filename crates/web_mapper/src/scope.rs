@@ -3,11 +3,81 @@
 use tsrs_ast::{self as ast, Kind, Node};
 use tsrs_core::P;
 
+/// Calls `found` for each `return` that belongs to no function under `root`.
+pub fn own_returns(root: P<Node>, found: &mut dyn FnMut(P<Node>)) {
+    if ast::is_function_like(root) {
+        return;
+    }
+    if root.kind() == Kind::ReturnStatement {
+        found(root);
+    }
+    root.for_each_child(&mut |child| {
+        own_returns(child, found);
+        false
+    });
+}
+
 /// An identifier that refers to nothing declared inside the walked code.
 pub struct FreeName {
     pub node: P<Node>,
     /// `{ name }`, which needs its key when the name is replaced.
     pub is_shorthand: bool,
+}
+
+/// Calls `found` for the name of each value a top-level statement declares, imports included.
+pub fn declared_names(statement: P<Node>, found: &mut dyn FnMut(P<Node>)) {
+    match statement.kind() {
+        Kind::VariableStatement => {
+            let list = statement.as_variable_statement().declaration_list;
+            for declaration in list.as_variable_declaration_list().declarations.nodes() {
+                pattern_names(declaration.name(), found);
+            }
+        }
+        Kind::FunctionDeclaration | Kind::ClassDeclaration | Kind::EnumDeclaration => {
+            pattern_names(statement.name(), found);
+        }
+        Kind::ImportDeclaration => {
+            let Some(clause) = statement.as_import_declaration().import_clause else {
+                return;
+            };
+            if clause.is_type_only() {
+                return;
+            }
+            let clause = clause.as_import_clause();
+            pattern_names(clause.name, found);
+            let Some(bindings) = clause.named_bindings else {
+                return;
+            };
+            if bindings.kind() == Kind::NamespaceImport {
+                pattern_names(bindings.name(), found);
+            } else {
+                for element in bindings.elements() {
+                    if !element.is_type_only() {
+                        pattern_names(element.name(), found);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Calls `found` for a declared name, or for each name in a pattern.
+fn pattern_names(name: Option<P<Node>>, found: &mut dyn FnMut(P<Node>)) {
+    let Some(name) = name else {
+        return;
+    };
+    match name.kind() {
+        Kind::Identifier => found(name),
+        Kind::ObjectBindingPattern | Kind::ArrayBindingPattern => {
+            for element in name.elements() {
+                if element.kind() == Kind::BindingElement {
+                    pattern_names(element.name(), found);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Calls `found` for each free identifier under `root`.
@@ -22,18 +92,7 @@ struct Walker<'a> {
 
 impl Walker<'_> {
     fn declare(&mut self, name: Option<P<Node>>) {
-        let Some(name) = name else {
-            return;
-        };
-        if name.kind() == Kind::Identifier {
-            self.scope.push(name.text());
-        } else if matches!(name.kind(), Kind::ObjectBindingPattern | Kind::ArrayBindingPattern) {
-            for element in name.elements() {
-                if element.kind() == Kind::BindingElement {
-                    self.declare(element.name());
-                }
-            }
-        }
+        pattern_names(name, &mut |name| self.scope.push(name.text()));
     }
 
     /// Declares the variables of a statement list or a loop before its contents are visited.

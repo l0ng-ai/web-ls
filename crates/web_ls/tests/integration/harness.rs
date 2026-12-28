@@ -103,6 +103,8 @@ impl Project {
                         Some("less") => "less",
                         Some("html") => "html",
                         Some("vue") => "vue",
+                        Some("svelte") => "svelte",
+                        Some("astro") => "astro",
                         _ => "css",
                     }),
                     version: 1,

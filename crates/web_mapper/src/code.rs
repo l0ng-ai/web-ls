@@ -1,5 +1,6 @@
 //! Generated TypeScript with the source range each part came from.
 
+use crate::expression::quoted;
 use tsrs_core::P;
 use tsrs_spanmap::{Feature, Kind, Segment, SpanMap};
 
@@ -88,6 +89,17 @@ impl Code {
             kind,
             features,
         });
+    }
+
+    /// Writes a string that is `span` in the source.
+    pub fn string(&mut self, text: &str, span: Span) {
+        if text.contains(['"', '\\', '\n', '\r']) {
+            self.mapped(&quoted(text), span, Kind::ATOM, Feature::None);
+        } else {
+            self.push("\"");
+            self.mapped(text, span, Kind::VERBATIM, Feature::All);
+            self.push("\"");
+        }
     }
 
     fn piece(&mut self, piece: &Piece) {

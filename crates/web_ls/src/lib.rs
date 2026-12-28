@@ -9,6 +9,7 @@ mod data;
 mod document;
 mod features;
 mod lint;
+mod rename;
 
 use std::sync::{Arc, OnceLock};
 
@@ -264,6 +265,12 @@ impl Extension for WebExtension {
         }
     }
 
+    fn renamed(&self, edit: &mut lsproto::WorkspaceEdit) {
+        if let Some(workspace) = self.workspace() {
+            rename::adjust(&workspace, edit);
+        }
+    }
+
     fn diagnostics(
         &self,
         ctx: &Context,
@@ -273,6 +280,12 @@ impl Extension for WebExtension {
     ) -> Result<(), Error> {
         if let Some(index) = self.index.get() {
             lint::diagnostics(ctx, ls, index, uri, diagnostics);
+        }
+        // Astro has JSX whatever the project's `jsx` option is.
+        if uri.0.ends_with(".astro") {
+            diagnostics.retain(|diagnostic| {
+                diagnostic.code.as_ref().and_then(|code| code.integer) != Some(17004)
+            });
         }
         Ok(())
     }

@@ -3,45 +3,120 @@
 //! These are content mappers (`tsrs_contentmapper`) that work inside the process: no process to start and no text to
 //! send. A project that configures a mapper for a file extension gets that one instead.
 
+mod astro;
 mod code;
 mod expression;
 mod scope;
-pub mod vue;
+mod svelte;
+mod vue;
 
 use std::sync::Arc;
 
-use tsrs_ast::{MappedDiagnosticDirective, MappedDiagnosticDirectivePolicy};
+use tsrs_ast::{
+    MappedDiagnosticDirective, MappedDiagnosticDirectivePolicy, SourceFile, SourceFileParseOptions,
+    unregister_source_text,
+};
+use tsrs_contentmapper::BUILTIN_MAPPER_PREFIX;
 use tsrs_contentmapper::{
     Definition, Error, Host, Manifest, Mapper, OptionDiagnostic, Project, ProjectSpec, Request,
     Timings, TransformResultFiles,
 };
-use tsrs_core::{Locale, TextRange};
+use tsrs_core::arena::Region;
+use tsrs_core::{Locale, P, ScriptKind, TextRange, tspath};
+use tsrs_spanmap::{Feature, Kind};
 
+use code::Piece;
 pub use code::{Code, Span};
 
-const VUE: &str = "vue (built in)";
+/// A translated component.
+pub struct Output {
+    pub code: Code,
+    pub extension: &'static str,
+    /// Whether the component is written in TypeScript, so that its types are checked.
+    pub is_checked: bool,
+}
+
+/// A component language, by its file extension.
+struct Language {
+    extension: &'static str,
+    generate: fn(&str, &str) -> Output,
+}
+
+const LANGUAGES: [Language; 3] = [
+    Language { extension: ".vue", generate: vue::generate },
+    Language { extension: ".svelte", generate: svelte::generate },
+    Language { extension: ".astro", generate: astro::generate },
+];
 
 /// The mappers this crate has.
 pub fn mappers() -> Vec<Mapper> {
-    vec![Mapper {
-        definition: Definition { extensions: vec![".vue".to_string()], ..Default::default() },
-        manifest: Manifest {
-            name: VUE.to_string(),
-            // Part of the key translated files are kept under.
-            version: env!("CARGO_PKG_VERSION").to_string(),
+    LANGUAGES
+        .iter()
+        .map(|language| Mapper {
+            definition: Definition {
+                extensions: vec![language.extension.to_string()],
+                ..Default::default()
+            },
+            manifest: Manifest {
+                name: format!("{BUILTIN_MAPPER_PREFIX}web-ls{}", language.extension),
+                // Part of the key translated files are kept under.
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
-    }]
+        })
+        .collect()
 }
 
-/// Whether the mapper is one of this crate's.
-pub fn is_builtin(mapper: &Mapper) -> bool {
-    mapper.manifest.name == VUE && mapper.definition.package.is_empty()
+/// Translates a component; None if the file is not one.
+pub fn generate(file_name: &str, source: &str) -> Option<Output> {
+    let language = LANGUAGES.iter().find(|language| file_name.ends_with(language.extension))?;
+    Some((language.generate)(file_name, source))
+}
+
+/// The name of the component's variable: going to an imported component goes there, which is its file.
+fn export_name() -> Piece {
+    Piece::Source {
+        text: "__VLS_export".to_string(),
+        span: Span { start: 0, end: 0 },
+        kind: Kind::ATOM,
+        features: Feature::Definition | Feature::TypeDefinition,
+    }
+}
+
+/// Parses generated text for as long as `action` runs, whose result must not refer to the tree.
+fn with_syntax_tree<T>(
+    file_name: &str,
+    text: &str,
+    extension: &str,
+    kind: ScriptKind,
+    action: impl FnOnce(P<SourceFile>) -> T,
+) -> T {
+    let region = Region::new(text.len() * 8);
+    let result = {
+        let _scope = region.enter();
+        let file_name = format!("{file_name}{extension}");
+        let options = SourceFileParseOptions {
+            path: tspath::to_path(&file_name, "/", true),
+            file_name,
+            ..Default::default()
+        };
+        let file = tsrs_parser::parse_source_file(options, text, kind);
+        let text_index = file.text_index.get();
+        region.on_free(Box::new(move || unregister_source_text(text_index)));
+        action(file)
+    };
+    drop(region);
+    result
 }
 
 fn transform(request: Request<'_>) -> TransformResultFiles {
-    let output = vue::generate(request.file_name, request.content);
+    let Some(output) = generate(request.file_name, request.content) else {
+        return TransformResultFiles {
+            mappings: Some(Code::default().span_map()),
+            ..Default::default()
+        };
+    };
     let ignore = |start: u32, end: u32| MappedDiagnosticDirective {
         original_range: TextRange::new(0, 0),
         virtual_range: TextRange::new(start, end),

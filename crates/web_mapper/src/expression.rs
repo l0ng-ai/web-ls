@@ -109,3 +109,77 @@ pub fn quoted(text: &str) -> String {
     tsrs_core::json::write_compact_string(&mut result, text);
     result
 }
+
+/// Where `scan_to` ends, outside of all brackets, strings and comments.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// At the `}` that closes what the scan started in.
+    Brace,
+    Comma,
+    /// At a comma or an opening parenthesis after a space.
+    CommaOrKey,
+}
+
+/// The offset from `from` where the scan stops, or the end of the text.
+pub fn scan_to(text: &str, from: usize, stop: Stop) -> usize {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut i = from;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if stack.last() == Some(&b'`') {
+            match byte {
+                b'\\' => i += 1,
+                b'`' => {
+                    stack.pop();
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                    stack.push(b'{');
+                    i += 1;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if stack.is_empty() {
+            let is_stop = match stop {
+                Stop::Brace => byte == b'}',
+                Stop::Comma => matches!(byte, b',' | b'}'),
+                Stop::CommaOrKey => {
+                    matches!(byte, b',' | b'}')
+                        || byte == b'(' && i > from && bytes[i - 1].is_ascii_whitespace()
+                }
+            };
+            if is_stop {
+                return i;
+            }
+        }
+        match byte {
+            b'"' | b'\'' => {
+                // A quote without its pair on the line is an apostrophe or text still being written.
+                let mut end = i + 1;
+                while end < bytes.len() && bytes[end] != byte && bytes[end] != b'\n' {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                if bytes.get(end) == Some(&byte) {
+                    i = end;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += memchr::memchr(b'\n', &bytes[i..]).unwrap_or(bytes.len() - i);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = memchr::memmem::find(&bytes[i + 2..], b"*/")
+                    .map_or(bytes.len(), |end| i + 2 + end + 1);
+            }
+            b'(' | b'[' | b'{' | b'`' => stack.push(byte),
+            b')' | b']' | b'}' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
