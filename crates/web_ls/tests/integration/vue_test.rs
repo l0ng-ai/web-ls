@@ -146,13 +146,39 @@ fn component_types() {
                          /></template>\n",
             vec!["2339 nope", "2345 Child"],
         ),
+        // The other script comes first, wherever it is written.
+        (
+            "Two.vue",
+            "/*|*/<script setup lang=\"ts\">\ncreate().nope\n</script>\n<script lang=\"ts\">\nexport const create = \
+             () => ({ a: 1 })\n</script>\n",
+            vec!["2339 nope"],
+        ),
+        // Properties whose type depends on a parameter.
+        (
+            "Spread.vue",
+            "/*|*/<script setup lang=\"ts\" generic=\"T\">\nconst props = withDefaults(defineProps<{ value: T; \
+             as?: string }>(), { as: 'a' })\n</script>\n<template><p v-bind=\"{ ...props, id: props.as.nope \
+             }\">{{ as.length }}</p></template>\n",
+            vec!["2339 nope"],
+        ),
+        (
+            "Events.vue",
+            "/*|*/<script setup lang=\"ts\">\nimport A from './Emits.vue'\nimport B from './Emits2.vue'\nconst \
+             list = { a: 1 }\nconst key: string = 'a'\n</script>\n<template><A @update:start-value=\"(id) => \
+             id.nope\" /><component :is=\"key ? A : B\" @update:start-value=\"(id) => id.nope\" \
+             />{{ list[key as keyof typeof list].nope }}</template>\n",
+            vec!["2339 nope", "2339 nope", "2339 nope"],
+        ),
         (
             "Plain.vue",
             "/*|*/<script setup>\nconst a = 1\na.nope\n</script>\n<template>{{ a.nope }}</template>\n",
             vec![],
         ),
     ] {
-        assert_eq!(problems(&[(name, source), ("Child.vue", CHILD)]), expected, "{source}");
+        let emits = "<script setup lang=\"ts\">\ndefineEmits<{ 'update:startValue': [id: number] }>()\n</script>\n";
+        let files =
+            [(name, source), ("Child.vue", CHILD), ("Emits.vue", emits), ("Emits2.vue", emits)];
+        assert_eq!(problems(&files), expected, "{source}");
     }
 }
 

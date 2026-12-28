@@ -1,7 +1,7 @@
 //! Vue components.
 //!
-//! The generated module has the template first, as a function that is never called, then the component's type, then the
-//! scripts as they are. Statements the parser cannot make sense of while a script is being written so leave the
+//! The generated module has the template as a function that is never called, then the component's type, then the script
+//! as it is; with `<script setup>`, any other script comes before all of it. Statements the parser cannot make sense of while a script is being written so leave the
 //! template alone.
 //!
 //! A name in the template appears twice: as a property of the component, whose type has references unwrapped, and in a
@@ -40,7 +40,9 @@ type __VLS_Any<T> = 0 extends 1 & T ? true : false;
 declare const __VLS_native: { [K in keyof import(\"vue\").NativeElements]: (props: import(\"vue\").NativeElements[K] & Record<string, unknown>) => void } & Record<string, (props: Record<string, any>) => void>;
 declare function __VLS_unknown(props: Record<string, any>): any;
 declare function __VLS_same<T>(props: T): T;
-declare function __VLS_use<T>(component: T): __VLS_Any<T> extends true ? (props: Record<string, any>) => any : T extends new (...args: any) => infer I ? (props: (I extends { $props: infer P } ? P : {}) & Record<string, unknown>) => I : T extends (...args: any) => any ? T : (props: Record<string, any>) => any;
+type __VLS_InstanceOf<T> = T extends new (...args: any) => infer I ? I : never;
+type __VLS_PropsOf<I> = I extends { $props: infer P } ? P : {};
+declare function __VLS_use<T>(component: T): __VLS_Any<T> extends true ? (props: Record<string, any>) => any : [T] extends [new (...args: any) => any] ? (props: __VLS_PropsOf<__VLS_InstanceOf<T>> & Record<string, unknown>) => __VLS_InstanceOf<T> : [T] extends [(...args: any) => any] ? T : (props: Record<string, any>) => any;
 declare function __VLS_slot<T, K extends string>(component: T, name: K): T extends { $slots: infer S } ? K extends keyof S ? NonNullable<S[K]> extends (props: infer P, ...args: any) => any ? P : any : any : any;
 type __VLS_Each<T> = __VLS_Any<T> extends true ? any : T extends number ? [number, number] : T extends Iterable<infer U> ? [U, number] : [T[keyof T], Extract<keyof T, string>, number];
 declare function __VLS_each<T>(source: T): __VLS_Each<NonNullable<T>>[];
@@ -58,6 +60,11 @@ pub fn generate(file_name: &str, source: &str) -> Output {
 
     let mut generator = Generator::new(source);
     generator.code.push(HELPERS);
+    // Setup can use what the other script declares, which runs first.
+    let push_normal =
+        |code: &mut Code| scripts.normal.map(|script| push_script(code, source, script));
+    let first = if scripts.setup.is_some() { push_normal(&mut generator.code) } else { None };
+    let component = generator.code.len();
     generator.code.push("function __VLS_template() {\n");
     if let Some(template) = block("template") {
         generator.nodes(&template.children);
@@ -77,7 +84,7 @@ pub fn generate(file_name: &str, source: &str) -> Output {
 
     let setup = scripts.setup.map(|script| push_script(&mut generator.code, source, script));
     let setup_end = generator.code.len();
-    let normal = scripts.normal.map(|script| push_script(&mut generator.code, source, script));
+    let normal = if scripts.setup.is_some() { first } else { push_normal(&mut generator.code) };
 
     let extension = if matches!(lang, "tsx" | "jsx") { ".tsx" } else { ".ts" };
     let script_kind = if extension == ".tsx" { ScriptKind::TSX } else { ScriptKind::TS };
@@ -182,10 +189,7 @@ pub fn generate(file_name: &str, source: &str) -> Output {
         edits.push(Edit { start: types, end: types, pieces: declarations });
         if let Some(generic) = scripts.generic(source) {
             let (start, end) = script.generic_wrapper(source, generic, &code);
-            edits.insert(
-                0,
-                Edit { start: HELPERS.len() as u32, end: HELPERS.len() as u32, pieces: start },
-            );
+            edits.insert(0, Edit { start: component, end: component, pieces: start });
             edits.push(Edit { start: setup_end, end: setup_end, pieces: end });
         }
         edits.extend(script.edits);

@@ -134,6 +134,14 @@ enum Form {
     Fragment,
 }
 
+/// Whether the attribute is the `:is` of `<component>`.
+fn is_component_choice(source: &str, attribute: &Attribute) -> bool {
+    matches!(
+        directive(source, attribute),
+        Directive::Bind(Some(argument)) if !argument.is_dynamic && argument.text == "is"
+    )
+}
+
 /// The property an attribute sets, if its name is known, and what names it.
 fn property_of(source: &str, attribute: &Attribute, form: Form) -> Option<(String, Span)> {
     let (name, span) = match directive(source, attribute) {
@@ -142,11 +150,7 @@ fn property_of(source: &str, attribute: &Attribute, form: Form) -> Option<(Strin
             (argument.text.to_string(), argument.span)
         }
         Directive::On(Some(argument)) if !argument.is_dynamic => {
-            let name = if argument.text.contains(':') {
-                capitalize(argument.text)
-            } else {
-                capitalize(&camelize(argument.text))
-            };
+            let name = capitalize(&camelize(argument.text));
             return Some((format!("on{name}"), argument.span));
         }
         Directive::Model(argument) if form != Form::Native => match argument {
@@ -331,7 +335,21 @@ impl<'a> Generator<'a> {
                 self.other_expressions(element, false);
             }
             Form::Unknown => {
-                self.code.push("__VLS_unknown");
+                // `<component :is="expression">`
+                let component = element
+                    .attributes
+                    .iter()
+                    .filter(|attribute| is_component_choice(source, attribute))
+                    .find_map(|attribute| attribute.value);
+                if let Some(component) = component {
+                    let variable = self.fresh("component");
+                    self.code.push(&format!("const {variable} = __VLS_use("));
+                    self.expression(component);
+                    self.code.push(")");
+                    own = Some(variable);
+                } else {
+                    self.code.push("__VLS_unknown");
+                }
                 self.properties(element, form);
                 self.code.push(";\n");
                 self.other_expressions(element, false);
@@ -469,6 +487,9 @@ impl<'a> Generator<'a> {
                     continue;
                 }
                 _ => {}
+            }
+            if form == Form::Unknown && is_component_choice(source, attribute) {
+                continue;
             }
             let Some((name, span)) = property_of(source, attribute, form) else {
                 continue;

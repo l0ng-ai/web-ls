@@ -385,15 +385,22 @@ impl Script {
             let _ = writeln!(text, "type __VLS_Props = {};", join(&self.props));
             let _ = writeln!(text, "type __VLS_Emits = {};", join(&self.emits));
             text.push_str("type __VLS_Setup = {");
-            for name in &self.names_in_order() {
+            // The properties' object has nothing to unwrap, and with type parameters TypeScript could not tell.
+            let props = self.own_props.as_deref().unwrap_or("{}");
+            let object = props.strip_prefix("typeof ").unwrap_or_default();
+            for name in self.names_in_order().iter().filter(|name| **name != object) {
                 let _ = write!(text, " {name}: typeof {name};");
             }
             text.push_str(" };\n");
             text.push_str("type __VLS_Self = __VLS_Instance<__VLS_Props, __VLS_Emits>;\n");
             let _ = writeln!(
                 text,
-                "type __VLS_Context = import(\"vue\").ShallowUnwrapRef<__VLS_Setup> & {} & __VLS_Self;",
-                self.own_props.as_deref().unwrap_or("{}")
+                "type __VLS_Context = import(\"vue\").ShallowUnwrapRef<__VLS_Setup> & {props} & __VLS_Self{};",
+                if self.has(object) {
+                    format!(" & {{ {object}: {props} }}")
+                } else {
+                    String::new()
+                }
             );
             let _ = writeln!(
                 text,
@@ -462,7 +469,7 @@ impl Script {
         ));
         let end = "return {} as { props: __VLS_Props & __VLS_PublicProps & \
                    import(\"vue\").EmitsToProps<__VLS_Emits> & Record<string, unknown>; \
-                   instance: __VLS_Public };\n})()) => ({} as import(\"vue\").VNode & typeof __VLS_setup[\"instance\"]);\n\
+                   instance: __VLS_Public };\n})()) => ({} as import(\"vue\").VNode & { __ctx?: any } & typeof __VLS_setup[\"instance\"]);\n\
                    export default __VLS_export;\n";
         (start, vec![Piece::Text(end.to_string())])
     }

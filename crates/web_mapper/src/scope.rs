@@ -125,6 +125,23 @@ impl Walker<'_> {
         }
     }
 
+    /// Types name declarations of the module, except for `typeof name`.
+    fn visit_type(&mut self, node: P<Node>) {
+        if node.kind() == Kind::TypeQuery {
+            let mut name = node.as_type_query_node().expr_name;
+            while name.kind() == Kind::QualifiedName {
+                name = name.as_qualified_name().left;
+            }
+            if name.kind() == Kind::Identifier && !self.scope.contains(&name.text()) {
+                (self.found)(FreeName { node: name, is_shorthand: false });
+            }
+        }
+        node.for_each_child(&mut |child| {
+            self.visit_type(child);
+            false
+        });
+    }
+
     fn visit(&mut self, node: P<Node>) {
         let depth = self.scope.len();
         match node.kind() {
@@ -140,8 +157,10 @@ impl Walker<'_> {
                 }
                 return;
             }
-            // Types name declarations of the module.
-            kind if ast::is_type_node_kind(kind) => return,
+            kind if ast::is_type_node_kind(kind) => {
+                self.visit_type(node);
+                return;
+            }
             Kind::Block | Kind::SourceFile => {
                 for &statement in node.statements() {
                     self.declare_statement(statement);
