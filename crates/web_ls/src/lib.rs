@@ -12,6 +12,7 @@ mod features;
 mod lint;
 mod markup;
 mod rename;
+mod routes;
 mod tailwind;
 
 use std::sync::{Arc, OnceLock};
@@ -52,6 +53,22 @@ impl WebExtension {
         })
     }
 
+    /// The document of a request whose position is in a link to a page.
+    fn link_document(
+        &self,
+        ls: &LanguageService,
+        uri: &DocumentUri,
+        position: lsproto::Position,
+    ) -> Option<(Workspace, Document)> {
+        let path = path_of(uri)?;
+        FileKind::from_path(&path)?;
+        let workspace = self.workspace()?;
+        let text = ls.get_program_and_file(uri).1.original_text();
+        let document = workspace.document_with_text(&path, text.into())?;
+        routes::link_at(&document.text, document.offset(position))?;
+        Some((workspace, document))
+    }
+
     /// The document of a request the TypeScript server handles, if this crate indexes it.
     fn document(&self, ls: &LanguageService, uri: &DocumentUri) -> Option<(Workspace, Document)> {
         let path = path_of(uri)?;
@@ -80,13 +97,23 @@ fn path_of(uri: &DocumentUri) -> Option<String> {
 fn is_owned(path: &str) -> bool {
     match FileKind::from_path(path) {
         Some(FileKind::Style(_)) => true,
-        // TypeScript has the templates of Angular components.
-        Some(FileKind::Markup) => {
-            matches!(path.rsplit_once('.'), Some((_, "html" | "htm")))
-                && !path.ends_with(".component.html")
-        }
+        Some(FileKind::Markup) => matches!(path.rsplit_once('.'), Some((_, "html" | "htm"))),
         _ => false,
     }
+}
+
+/// Whether the file is the template of an Angular component, which TypeScript has. The same conditions as the
+/// program's (`angular_template` in `tsrs_compiler`).
+fn is_angular_template(workspace: &Workspace, path: &str) -> bool {
+    let Some(stem) = path.strip_suffix(".html") else {
+        return false;
+    };
+    let name = path.rsplit('/').next().unwrap_or(path);
+    workspace.index.text(&format!("{stem}.ts")).is_some_and(|component| {
+        component.contains("templateUrl")
+            && component.contains("@angular/core")
+            && component.contains(name)
+    })
 }
 
 /// `textDocument.uri` of any request's params.
@@ -217,6 +244,7 @@ impl Extension for WebExtension {
         Some(BuiltinContentMappers {
             mappers: web_mapper::mappers(),
             host: Arc::new(web_mapper::BuiltinHost),
+            embedded: Some(web_mapper::embedded),
         })
     }
 
@@ -273,7 +301,7 @@ impl Extension for WebExtension {
                 ))
             })));
         }
-        if !is_owned(&path) {
+        if !is_owned(&path) || is_angular_template(&workspace, &path) {
             return Ok(Dispatch::Pass);
         }
         if req.id.is_none() {
@@ -318,6 +346,24 @@ impl Extension for WebExtension {
         if let Some(index) = self.index.get() {
             lint::diagnostics(ctx, ls, index, uri, diagnostics);
         }
+        // Templates have no other way to write what `noPropertyAccessFromIndexSignature` asks for.
+        let is_code = |diagnostic: &lsproto::Diagnostic, code: i32| {
+            diagnostic.code.as_ref().and_then(|code| code.integer) == Some(code)
+        };
+        if diagnostics.iter().any(|diagnostic| is_code(diagnostic, 4111)) {
+            let is_template = matches!(uri.0.rsplit_once('.'), Some((_, "html")));
+            let text = ls.get_program_and_file(uri).1.original_text();
+            let document = path_of(uri)
+                .zip(self.workspace())
+                .and_then(|(path, workspace)| workspace.document_with_text(&path, text.into()));
+            diagnostics.retain(|diagnostic| {
+                !is_code(diagnostic, 4111)
+                    || !(is_template
+                        || document.as_ref().is_some_and(|document| {
+                            rename::in_inline_template(document, diagnostic.range)
+                        }))
+            });
+        }
         // Astro has JSX whatever the project's `jsx` option is.
         if matches!(uri.0.rsplit_once('.'), Some((_, "astro"))) {
             diagnostics.retain(|diagnostic| {
@@ -333,6 +379,12 @@ impl Extension for WebExtension {
         ls: &LanguageService,
         params: &lsproto::DefinitionParams,
     ) -> Result<Option<lsproto::DefinitionResponse>, Error> {
+        let link = self.link_document(ls, &params.text_document.uri, params.position);
+        if let Some(page) = link.and_then(|(workspace, document)| {
+            workspace.route_definition(&document, params.position)
+        }) {
+            return Ok(Some(page));
+        }
         let Some((workspace, document)) = self.document(ls, &params.text_document.uri) else {
             return Ok(None);
         };
@@ -360,6 +412,12 @@ impl Extension for WebExtension {
         params: &lsproto::CompletionParams,
     ) -> Result<Option<lsproto::CompletionResponse>, Error> {
         let uri = &params.text_document.uri;
+        let link = self.link_document(ls, uri, params.position);
+        if let Some(pages) = link
+            .and_then(|(workspace, document)| workspace.complete_route(&document, params.position))
+        {
+            return Ok(Some(pages));
+        }
         let Some((workspace, document)) = self.document(ls, uri) else {
             return Ok(None);
         };

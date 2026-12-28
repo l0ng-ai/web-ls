@@ -7,14 +7,20 @@ const COMMON: &str = "export interface Observable<T> { subscribe(next: (value: T
 export declare class AsyncPipe { transform<T>(value: Observable<T> | null | undefined): T | null }
 export declare class DatePipe { transform(value: Date | string | number | null | undefined, format?: string): string | null }
 ";
-const CLASS: &str = "import type { Observable } from '@angular/common'
+const CORE: &str = "export declare function Component(options: any): (target: any) => any\n";
+const CLASS: &str = "import { Component } from '@angular/core'
+import type { Observable } from '@angular/common'
 export interface User { id: number; name: string }
+@Component({ templateUrl: './user-list.component.html' })
 export class UserListComponent {
   users: User[] = []
   user: User | null = null
   user$!: Observable<User>
   created = new Date()
   count = 1
+  map: { [key: string]: string } = {}
+  delete = { emit(value: number) {} }
+  find(): User | null { return null }
   protected hidden = 'a'
   private secret = 1
   select(user: User) { return this.secret }
@@ -23,8 +29,11 @@ export class UserListComponent {
 ";
 
 fn project(files: &[(&str, &str)]) -> Project {
-    let mut all =
-        vec![("node_modules/@angular/common/index.d.ts", COMMON), ("tsconfig.json", CONFIG)];
+    let mut all = vec![
+        ("node_modules/@angular/core/index.d.ts", CORE),
+        ("node_modules/@angular/common/index.d.ts", COMMON),
+        ("tsconfig.json", CONFIG),
+    ];
     all.extend_from_slice(files);
     Project::new(&all)
 }
@@ -60,6 +69,15 @@ fn template_types() {
             "{{ (user$ | async)?.nope }}{{ created | date: count }}{{ count | custom: 1 }}",
             vec!["2339 nope", "2345 count"],
         ),
+        (
+            "@if (find(); as u) { {{ u.name }}{{ u.nope }} }<p *ngIf=\"find() as u\">{{ u.id }}</p>",
+            vec!["2339 nope"],
+        ),
+        (
+            "<p (click)=\"delete.emit(1); select({ delete: 1, x: 'new' }.nope)\"></p>",
+            vec!["2339 nope"],
+        ),
+        ("{{ map.title }}", vec![]),
         ("<ng-container *ngIf=\"user$ | async as u\">{{ u.id }}</ng-container>", vec![]),
         (
             "<input #box (input)=\"select($event)\" (keyup.enter)=\"count = box.value\">{{ box.nope }}",
@@ -122,7 +140,7 @@ fn names_connect_class_and_template() {
 fn definition_and_completion() {
     let project = project(&[(TEMPLATE, "{{ user/*|*/s.length }}\n"), COMPONENT]);
     let response: lsproto::DefinitionResponse = project.typed(Method::TEXT_DOCUMENT_DEFINITION, "");
-    assert_eq!(project.show(response.locations), ["user-list.component.ts:4:users"]);
+    assert_eq!(project.show(response.locations), ["user-list.component.ts:6:users"]);
     project.close();
     for template in ["{{ /*|*/ }}", "{{ us/*|*/ }}", "<p [id]=\"/*|*/\"></p>", "@if (/*|*/) { }"] {
         let project = self::project(&[(TEMPLATE, template), COMPONENT]);
@@ -133,4 +151,87 @@ fn definition_and_completion() {
             response.list.unwrap().items.into_iter().map(|item| item.label).collect();
         assert!(labels.iter().any(|label| label == "users"), "{template}: {labels:?}");
     }
+}
+
+/// A component with its template in the decorator, marked with `/*|*/`.
+fn inline(template: &str) -> String {
+    CLASS.replace(
+        "templateUrl: './user-list.component.html'",
+        &format!("selector: 'app-users', template: `{template}`"),
+    )
+}
+
+#[test]
+fn inline_templates() {
+    for (template, expected) in [
+        ("{{ count.nope }}{{ hidden.length }}{{ secret }}", vec!["2339 nope", "2341 secret"]),
+        (
+            "\n  @for (u of users; track u.id) { <b (click)=\"select(u.id)\">{{ u.name }}</b> }\n",
+            vec!["2345 u.id"],
+        ),
+        ("<p *ngIf=\"user$ | async as u\">{{ u.nope }}</p>", vec!["2339 nope"]),
+        ("{{ users[0].name }}{{ 'a' | uppercase }}", vec![]),
+        // Not the source's text, so not checked.
+        ("{{ count.nope }}\\n", vec![]),
+        ("{{ count.nope }}${1}", vec![]),
+    ] {
+        let source = inline(&format!("/*|*/{template}"));
+        let mut found = errors(project(&[("users.ts", &source)]));
+        found.sort();
+        assert_eq!(found, expected, "{template}");
+    }
+}
+
+#[test]
+fn inline_template_features() {
+    let completion = |source: &str| {
+        let project = project(&[("users.ts", source)]);
+        let response: lsproto::CompletionResponse =
+            project.typed(Method::TEXT_DOCUMENT_COMPLETION, "");
+        project.close();
+        response.list.unwrap().items.into_iter().map(|item| item.label).collect::<Vec<_>>()
+    };
+    let labels = completion(&inline("{{ us/*|*/ }}"));
+    assert!(labels.iter().any(|label| label == "users"), "{labels:?}");
+    let labels = completion(&inline("{{ user?./*|*/ }}"));
+    assert!(labels.iter().any(|label| label == "name"), "{labels:?}");
+
+    let marked = inline("{{ user/*|*/s.length }}");
+    let project = project(&[("users.ts", &marked)]);
+    let response: lsproto::DefinitionResponse = project.typed(Method::TEXT_DOCUMENT_DEFINITION, "");
+    assert_eq!(project.show(response.locations), ["users.ts:6:users"]);
+    project.close();
+
+    // Rename from the class changes the template, and the reverse.
+    let template = "<p [title]=\"{ count }\">{{ count }}</p>";
+    let expected =
+        inline("<p [title]=\"{ count: total }\">{{ total }}</p>").replace("count = 1", "total = 1");
+    for marked in [
+        inline(template).replace("count = 1", "cou/*|*/nt = 1"),
+        inline(&template.replace("{{ count", "{{ cou/*|*/nt")),
+    ] {
+        let project = self::project(&[("users.ts", &marked)]);
+        let edit: lsproto::WorkspaceEdit =
+            project.typed(Method::TEXT_DOCUMENT_RENAME, r#","newName":"total""#);
+        assert_eq!(project.apply(edit), [("users.ts".to_string(), expected.clone())]);
+        project.close();
+    }
+}
+
+#[test]
+fn short_file_names() {
+    let class = CLASS
+        .replace("user-list.component.html", "user-list.html")
+        .replace("UserListComponent", "UserList");
+    let found = errors(project(&[
+        ("user-list.html", "/*|*/{{ count.nope }}{{ users.length }}\n"),
+        ("user-list.ts", &class),
+    ]));
+    assert_eq!(found, ["2339 nope"]);
+    // HTML that no component names is only HTML.
+    let found = errors(project(&[
+        ("page.html", "/*|*/{{ count.nope }}\n"),
+        ("page.ts", "export const a = 1\n"),
+    ]));
+    assert!(found.is_empty(), "{found:?}");
 }

@@ -19,8 +19,8 @@ use tsrs_ast::{
 };
 use tsrs_contentmapper::BUILTIN_MAPPER_PREFIX;
 use tsrs_contentmapper::{
-    Definition, Error, Host, Manifest, Mapper, OptionDiagnostic, Project, ProjectSpec, Request,
-    Timings, TransformResultFiles,
+    Definition, Error, Host, Manifest, MappedResult, Mapper, OptionDiagnostic, Project,
+    ProjectSpec, Request, Timings, TransformResultFiles,
 };
 use tsrs_core::arena::Region;
 use tsrs_core::{Locale, P, ScriptKind, TextRange, tspath};
@@ -47,7 +47,7 @@ const LANGUAGES: [Language; 4] = [
     Language { extension: ".vue", generate: vue::generate },
     Language { extension: ".svelte", generate: svelte::generate },
     Language { extension: ".astro", generate: astro::generate },
-    Language { extension: ".component.html", generate: angular::generate },
+    Language { extension: ".html", generate: angular::generate },
 ];
 
 /// The mappers this crate has.
@@ -57,6 +57,8 @@ pub fn mappers() -> Vec<Mapper> {
         .map(|language| Mapper {
             definition: Definition {
                 extensions: vec![language.extension.to_string()],
+                // HTML is Angular's only where a component says so.
+                referenced_only: language.extension == ".html",
                 ..Default::default()
             },
             manifest: Manifest {
@@ -119,6 +121,29 @@ fn transform(request: Request<'_>) -> TransformResultFiles {
             ..Default::default()
         };
     };
+    TransformResultFiles {
+        mappings: Some(output.code.span_map()),
+        diagnostic_directives: diagnostic_directives(&output),
+        text: output.code.text,
+        virtual_extension: output.extension.to_string(),
+        ..Default::default()
+    }
+}
+
+/// Translates the templates in the file's Angular components.
+pub fn embedded(file: P<SourceFile>) -> Vec<MappedResult> {
+    angular::inline(file)
+        .into_iter()
+        .map(|output| MappedResult {
+            mappings: Some(output.code.span_map()),
+            diagnostic_directives: diagnostic_directives(&output),
+            text: output.code.text,
+            virtual_extension: output.extension.to_string(),
+        })
+        .collect()
+}
+
+fn diagnostic_directives(output: &Output) -> Vec<MappedDiagnosticDirective> {
     let ignore = |start: u32, end: u32| MappedDiagnosticDirective {
         original_range: TextRange::new(0, 0),
         virtual_range: TextRange::new(start, end),
@@ -143,13 +168,7 @@ fn transform(request: Request<'_>) -> TransformResultFiles {
     } else {
         diagnostic_directives.push(ignore(0, end));
     }
-    TransformResultFiles {
-        mappings: Some(output.code.span_map()),
-        text: output.code.text,
-        virtual_extension: output.extension.to_string(),
-        diagnostic_directives,
-        ..Default::default()
-    }
+    diagnostic_directives
 }
 
 /// Runs this crate's mappers.

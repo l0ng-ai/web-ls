@@ -1,14 +1,16 @@
-//! Angular templates in files of their own, `name.component.html`.
+//! Angular templates, in files of their own or in the component's decorator.
 //!
 //! The generated module has a class that extends the component's, so that the template's expressions can be written as
-//! uses of `this`, those of protected members included. The component is found by the names Angular's style guide
-//! gives them: `user-list.component.html` belongs to `UserListComponent` in `user-list.component.ts`. Under any other
-//! name every expression has the type `any`.
+//! uses of `this`, those of protected members included. For a template in a
+//! file of its own the component is found by the names Angular's style guide gives them: `user-list.html` belongs to
+//! `UserList` in `user-list.ts`, `user-list.component.html` to `UserListComponent` in `user-list.component.ts`. Under
+//! any other name every expression has the type `any`.
 
 use std::fmt::Write as _;
 
-use tsrs_ast::Kind as SyntaxKind;
-use tsrs_core::{ScriptKind, tspath};
+use tsrs_ast::{Kind as SyntaxKind, Node as SyntaxNode, SourceFile};
+use tsrs_core::{P, ScriptKind, tspath};
+use tsrs_scanner::get_token_pos_of_node;
 use tsrs_spanmap::{Feature, Kind};
 
 use crate::code::{Code, Edit, Piece, Span};
@@ -18,6 +20,7 @@ use crate::{Output, with_syntax_tree};
 
 const HELPERS: &str = "\
 type __VLS_Any<T> = 0 extends 1 & T ? true : false;
+declare function __VLS_truthy<T>(value: T): T extends null | undefined | false | 0 | \"\" ? never : T;
 type __VLS_Event<K extends string> = K extends keyof HTMLElementEventMap ? HTMLElementEventMap[K] : any;
 declare function __VLS_dom<K extends string>(tag: K): K extends keyof HTMLElementTagNameMap ? HTMLElementTagNameMap[K] : any;
 declare function __VLS_each<T>(list: T): __VLS_Any<T> extends true ? any[] : NonNullable<T> extends Iterable<infer U> ? U[] : any[];
@@ -70,8 +73,95 @@ pub fn generate(file_name: &str, source: &str) -> Output {
     let base = &*tspath::get_base_file_name(file_name);
     let module = base.strip_suffix(".html").unwrap_or(base);
     let class = capitalize(&camelize(&module.replace('.', "-")));
+    translate(file_name, source, 0, module, &[&class, &format!("{class}Component")])
+}
 
-    let nodes = Parser { source, pos: 0, open: Vec::new() }.parse();
+/// Translates the templates written in `@Component({ template: `...` })`, for exported classes.
+pub fn inline(file: P<SourceFile>) -> Vec<Output> {
+    let source = file.text();
+    let base = &*tspath::get_base_file_name(file.file_name());
+    let Some(module) = base.strip_suffix(".ts") else {
+        return Vec::new();
+    };
+    if file.is_declaration_file()
+        || memchr::memmem::find(source.as_bytes(), b"@Component").is_none()
+    {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    for class in file.statements().nodes() {
+        if class.kind() != SyntaxKind::ClassDeclaration {
+            continue;
+        }
+        let Some(name) = class.name() else {
+            continue;
+        };
+        for template in class.modifier_nodes().iter().filter_map(|&node| template_of(node)) {
+            let end = template.end().source_offset().unwrap_or_default() as usize - 1;
+            let start = get_token_pos_of_node(template, file, false) as usize + 1;
+            // With escapes the string's text is not the source's; an unterminated one is still being written.
+            let is_plain = start <= end
+                && !source[start..end].contains('\\')
+                && source.as_bytes()[start - 1] == source.as_bytes()[end];
+            if is_plain {
+                result.push(translate(
+                    file.file_name(),
+                    &source[..end],
+                    start,
+                    module,
+                    &[name.text()],
+                ));
+            }
+        }
+    }
+    result
+}
+
+/// The string in `@Component({ template: "..." })`.
+fn template_of(decorator: P<SyntaxNode>) -> Option<P<SyntaxNode>> {
+    if decorator.kind() != SyntaxKind::Decorator {
+        return None;
+    }
+    let call = decorator.as_decorator().expression;
+    if call.kind() != SyntaxKind::CallExpression
+        || call.expression().is_none_or(|callee| {
+            callee.kind() != SyntaxKind::Identifier || callee.text() != "Component"
+        })
+    {
+        return None;
+    }
+    let options = call.arguments().first()?;
+    if options.kind() != SyntaxKind::ObjectLiteralExpression {
+        return None;
+    }
+    options
+        .properties()
+        .iter()
+        .filter(|property| {
+            property.kind() == SyntaxKind::PropertyAssignment
+                && property.name().is_some_and(|name| {
+                    name.kind() == SyntaxKind::Identifier && name.text() == "template"
+                })
+        })
+        .find_map(|property| property.initializer())
+        .filter(|value| {
+            matches!(
+                value.kind(),
+                SyntaxKind::StringLiteral | SyntaxKind::NoSubstitutionTemplateLiteral
+            )
+        })
+}
+
+/// Translates the template from `start` to the end of `source`. The component is the first of `classes` that the
+/// module exports.
+fn translate(
+    file_name: &str,
+    source: &str,
+    start: usize,
+    module: &str,
+    classes: &[&str],
+) -> Output {
+    let nodes = Parser { source, pos: start, open: Vec::new() }.parse();
     let mut writer =
         Writer { source, code: Code::default(), expressions: Vec::new(), guards: Vec::new() };
     writer.code.push(HELPERS);
@@ -79,11 +169,14 @@ pub fn generate(file_name: &str, source: &str) -> Output {
         let _ =
             writeln!(writer.code.text, "declare const __VLS_pipe_{name}: __VLS_Pipe<\"{pipe}\">;");
     }
+    let mut class = "string extends keyof __VLS_Module ? any : ".to_string();
+    for name in classes {
+        let _ = write!(class, "__VLS_Module extends {{ {name}: infer C }} ? C : ");
+    }
     let _ = write!(
         writer.code.text,
         "type __VLS_Module = typeof import({});\n\
-         declare const __VLS_Class: string extends keyof __VLS_Module ? any : __VLS_Module extends {{ {class}: \
-         infer C }} ? C : any;\n\
+         declare const __VLS_Class: {class}any;\n\
          abstract class Template extends __VLS_Class {{\n__VLS_template() {{\nlet __VLS_condition;\n",
         quoted(&format!("./{module}"))
     );
@@ -406,7 +499,14 @@ struct Writer<'a> {
 impl Writer<'_> {
     fn copy(&mut self, span: Span) {
         let start = self.code.len();
-        self.code.copy(self.source, span, Feature::All);
+        let mut from = span.start as usize;
+        for name in keyword_names(span.text(self.source)) {
+            let at = span.start as usize + name;
+            self.code.copy(self.source, Span::new(from, at), Feature::All);
+            self.code.push("this.");
+            from = at;
+        }
+        self.code.copy(self.source, Span::new(from, span.end as usize), Feature::All);
         self.expressions.push((start, self.code.len()));
     }
 
@@ -610,7 +710,7 @@ impl Writer<'_> {
                 let condition = parts.as_ref().and_then(|parts| parts.first().copied());
                 if let Some(condition) = condition.filter(|_| name != "else") {
                     self.condition(condition);
-                    let text = condition.text(self.source);
+                    let text = &*escaped(condition.text(self.source));
                     let is_whole = closers(text).is_some_and(|c| c.is_empty())
                         && !text.trim().is_empty()
                         && !has_pipe(text);
@@ -728,12 +828,12 @@ impl Writer<'_> {
         if has_pipe(text) {
             self.code.push(" = __VLS_condition;\n");
         } else {
-            // Written again, the expression is narrowed here.
-            self.code.push(" = ");
+            // Written again: a name in it is narrowed here, and the function does so for a call.
+            self.code.push(" = __VLS_truthy(");
             let start = self.code.len();
-            self.code.push(&format!("({text}\n)"));
+            self.code.push(&format!("{}\n", escaped(text)));
             self.expressions.push((start, self.code.len()));
-            self.code.push(";\n");
+            self.code.push(");\n");
         }
     }
 
@@ -799,7 +899,7 @@ impl Writer<'_> {
                 };
                 self.condition(condition);
                 self.code.push("{\n");
-                let text = condition.text(source);
+                let text = &*escaped(condition.text(source));
                 if closers(text).is_some_and(|c| c.is_empty())
                     && !text.trim().is_empty()
                     && !has_pipe(text)
@@ -956,6 +1056,57 @@ impl Writer<'_> {
             }
         }
     }
+}
+
+/// Words that are names in a template but not in TypeScript.
+const KEYWORDS: [&str; 27] = [
+    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
+    "enum", "export", "extends", "finally", "for", "function", "import", "new", "return", "super",
+    "switch", "throw", "try", "while", "with", "yield", "await",
+];
+
+/// Where members of the component with such names start, as in `delete.emit()`.
+fn keyword_names(text: &str) -> Vec<usize> {
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let mut result = Vec::new();
+    let mut pos = 0;
+    while let Some(first) = text[pos..].chars().next() {
+        if matches!(first, '"' | '\'' | '`') {
+            let length = text[pos + 1..].find(first).map_or(text.len() - pos, |n| n + 2);
+            pos += length;
+            continue;
+        }
+        if !is_word(first) {
+            pos += first.len_utf8();
+            continue;
+        }
+        let length = text[pos..].find(|c| !is_word(c)).unwrap_or(text.len() - pos);
+        // A member of something else, or a key.
+        let before = text[..pos].trim_end();
+        let is_key =
+            before.ends_with(['{', ',']) && text[pos + length..].trim_start().starts_with(':');
+        if !is_key && !before.ends_with('.') && KEYWORDS.contains(&&text[pos..pos + length]) {
+            result.push(pos);
+        }
+        pos += length;
+    }
+    result
+}
+
+fn escaped(text: &str) -> std::borrow::Cow<'_, str> {
+    let names = keyword_names(text);
+    if names.is_empty() {
+        return text.into();
+    }
+    let mut result = String::with_capacity(text.len() + names.len() * 5);
+    let mut from = 0;
+    for name in names {
+        result.push_str(&text[from..name]);
+        result.push_str("this.");
+        from = name;
+    }
+    result.push_str(&text[from..]);
+    result.into()
 }
 
 /// Whether there can be a pipe in the text: a `|` that is not a part of `||`.

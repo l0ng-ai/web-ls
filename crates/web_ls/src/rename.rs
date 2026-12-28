@@ -28,15 +28,18 @@ fn adjust_file<'e>(
     };
     // Whether the template's names are written as properties of the component.
     let has_context = match path.rsplit_once('.') {
-        Some((_, "vue")) => true,
-        Some((stem, "html")) if stem.ends_with(".component") => true,
+        Some((_, "vue" | "html" | "ts")) => true,
         Some((_, "svelte" | "astro")) => false,
         _ => return,
     };
     let Some(document) = workspace.document(&path) else {
         return;
     };
+    let is_script = matches!(path.rsplit_once('.'), Some((_, "ts")));
     for edit in edits {
+        if is_script && !in_inline_template(&document, edit.range) {
+            continue;
+        }
         if has_context {
             hyphenate(&document, edit);
             shorthand_property(&document, edit);
@@ -48,6 +51,19 @@ fn adjust_file<'e>(
 
 fn offsets(document: &Document, range: lsproto::Range) -> (usize, usize) {
     (document.offset(range.start) as usize, document.offset(range.end) as usize)
+}
+
+/// Whether the range is in the template string of an Angular component.
+pub fn in_inline_template(document: &Document, range: lsproto::Range) -> bool {
+    let before = &document.text[..offsets(document, range).0];
+    let Some(property) = before.rfind("template:") else {
+        return false;
+    };
+    let value = before[property + "template:".len()..].trim_start();
+    value
+        .chars()
+        .next()
+        .is_some_and(|quote| matches!(quote, '`' | '"' | '\'') && !value[1..].contains(quote))
 }
 
 /// `<my-item>` and `:my-title` stay in this form.

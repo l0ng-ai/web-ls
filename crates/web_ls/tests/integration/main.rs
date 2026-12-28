@@ -7,6 +7,7 @@ mod lsptestutil;
 mod markup_test;
 mod quick_fix_test;
 mod refactor_test;
+mod routes_test;
 mod style_test;
 mod svelte_test;
 mod tailwind_test;

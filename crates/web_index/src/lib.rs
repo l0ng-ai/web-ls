@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use tsrs_core::tspath;
-use tsrs_vfs::FS;
+use tsrs_vfs::{Entries, FS};
 use web_syntax::css::{self, Dialect};
 use web_syntax::{Fact, NameKind, Role, Span, html};
 
@@ -334,6 +334,10 @@ impl Index {
         if FileKind::from_path(path).is_some_and(|kind| kind != FileKind::Script) {
             self.postponed.lock().unwrap().found(path);
         }
+    }
+
+    pub fn entries(&self, directory: &str) -> Entries {
+        self.fs.get_accessible_entries(directory)
     }
 
     pub fn text(&self, path: &str) -> Option<Arc<str>> {
