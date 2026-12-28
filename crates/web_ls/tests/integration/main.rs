@@ -5,3 +5,4 @@ mod lsptestutil;
 mod quick_fix_test;
 mod refactor_test;
 mod style_test;
+mod vue_test;

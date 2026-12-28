@@ -16,6 +16,7 @@ use tsrs_core::context::Context;
 use tsrs_ls::LanguageService;
 use tsrs_lsp::extension::{Dispatch, Extension};
 use tsrs_lsproto::{self as lsproto, DocumentUri, Error, Json, Method, RequestMessage, Value};
+use tsrs_project::BuiltinContentMappers;
 use tsrs_vfs::FS;
 use web_index::{FileKind, Index};
 use web_syntax::PositionEncoding;
@@ -191,6 +192,13 @@ impl Extension for WebExtension {
             // Without the scan the index holds the open files only; do not let queries wait for it.
             index.scan(&[]);
         }
+    }
+
+    fn content_mappers(&self) -> Option<BuiltinContentMappers> {
+        Some(BuiltinContentMappers {
+            mappers: web_mapper::mappers(),
+            host: Arc::new(web_mapper::BuiltinHost),
+        })
     }
 
     fn watch_globs(&self) -> Vec<String> {

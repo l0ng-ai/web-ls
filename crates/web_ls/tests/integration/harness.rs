@@ -102,6 +102,7 @@ impl Project {
                         Some("scss") => "scss",
                         Some("less") => "less",
                         Some("html") => "html",
+                        Some("vue") => "vue",
                         _ => "css",
                     }),
                     version: 1,
@@ -195,6 +196,12 @@ impl Project {
             .collect();
         shown.sort();
         shown
+    }
+
+    /// The text of the opened document in the range.
+    pub fn marked(&self, range: lsproto::Range) -> &str {
+        let text = self.text(&self.path);
+        &text[offset(text, range.start)..offset(text, range.end)]
     }
 
     /// The files an edit changes or creates, with their new text.

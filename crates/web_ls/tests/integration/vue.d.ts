@@ -1,0 +1,51 @@
+// The parts of Vue's types that components use, for tests.
+export interface Ref<T = any> { value: T; readonly __ref: true }
+export declare function ref<T>(value: T): Ref<T>;
+export declare function computed<T>(getter: () => T): Ref<T>;
+export type ShallowUnwrapRef<T> = { [K in keyof T]: T[K] extends Ref<infer V> ? V : T[K] };
+export interface VNode { type: unknown }
+export interface VNodeProps { key?: PropertyKey }
+export interface AllowedComponentProps { class?: unknown; style?: unknown }
+export interface ComponentCustomProps {}
+export type ObjectEmitsOptions = Record<string, ((...args: any[]) => any) | null>;
+export type EmitsOptions = ObjectEmitsOptions | string[];
+export type ShortEmitsToObject<E> = E extends Record<string, any[]> ? { [K in keyof E]: (...args: E[K]) => any } : E;
+export type EmitsToProps<T extends EmitsOptions> = {
+  [K in string & keyof T as `on${Capitalize<K>}`]?: T[K] extends (...args: infer P) => any ? (...args: P) => any : never;
+};
+export type Slot = (...args: any[]) => unknown[];
+export type ComponentPublicInstance<P = {}, B = {}, D = {}, C = {}, M = {}, E extends EmitsOptions = {}, PublicProps = P> = {
+  $props: { [K in keyof P]: P[K] } & PublicProps;
+  $slots: Readonly<{ [name: string]: Slot | undefined }>;
+  $emit: (event: keyof E, ...args: any[]) => void;
+  $attrs: Record<string, unknown>;
+} & { [K in keyof P]: P[K] } & B;
+export type ExtractPublicPropTypes<O> = {
+  [K in keyof O]?: O[K] extends { type: () => infer T } ? T : O[K] extends () => infer T ? T : any;
+};
+type Data<P, D, M> = P & D & M;
+export declare function defineComponent<P, D, M>(options: {
+  name?: string;
+  props?: { [K in keyof P]: () => P[K] };
+  components?: Record<string, unknown>;
+  data?(): D;
+  methods?: M & ThisType<Data<P, D, M>>;
+}): new (...args: any[]) => ComponentPublicInstance<P, D & M>;
+export interface NativeElements {
+  div: { id?: string; class?: any; onClick?: (event: { clientX: number }) => void };
+  p: { id?: string };
+  input: { disabled?: boolean | "true" | "false"; value?: any };
+  button: { onClick?: (event: { clientX: number }) => void };
+}
+export interface GlobalComponents { KeepAlive: new () => { $props: { max?: number }; $slots: { default: () => any } } }
+declare global {
+  function defineProps<T>(): Readonly<T>;
+  function defineProps<const T extends string>(names: T[]): { [K in T]?: any };
+  function defineProps<T>(options: T): Readonly<ExtractPublicPropTypes<T>>;
+  function withDefaults<T, D>(props: T, defaults: D): Omit<T, keyof D> & { [K in keyof T & keyof D]-?: NonNullable<T[K]> };
+  function defineEmits<T>(): T;
+  function defineEmits(names: string[]): (event: string, ...args: any[]) => void;
+  function defineModel<T>(name?: string, options?: object): Ref<T | undefined>;
+  function defineExpose(exposed: object): void;
+  function defineSlots<T>(): T;
+}

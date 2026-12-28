@@ -1,0 +1,588 @@
+//! Writes a template as TypeScript statements that use its expressions the way Vue does.
+
+use tsrs_spanmap::{Feature, Kind};
+
+use super::template::{Attribute, Element, Node};
+use crate::code::{Code, Span};
+use crate::expression::{camelize, capitalize, closers, is_identifier, quoted};
+
+/// Generated text to look for names of the component in.
+#[derive(Clone, Copy, Debug)]
+pub struct Expression {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// The tag of a component. The generated text at `start` is a placeholder for the component.
+#[derive(Clone, Copy, Debug)]
+pub struct Tag {
+    pub start: u32,
+    pub end: u32,
+    pub span: Span,
+    pub close: Option<Span>,
+}
+
+pub struct Slot {
+    pub name: String,
+    pub variable: String,
+}
+
+pub struct Generator<'a> {
+    pub source: &'a str,
+    pub code: Code,
+    pub expressions: Vec<Expression>,
+    pub tags: Vec<Tag>,
+    pub slots: Vec<Slot>,
+    /// The conditions around the current element, as statements that leave a function if they do not hold.
+    guards: Vec<String>,
+    /// The variable of the component whose slots the current children are.
+    parent: Option<String>,
+    counter: u32,
+}
+
+pub const PLACEHOLDER: &str = "__VLS_tag";
+
+/// How an attribute is written.
+enum Directive<'a> {
+    Static,
+    /// `:name`, `v-bind:name`; without a name, an object of properties.
+    Bind(Option<Argument<'a>>),
+    /// `@name`, `v-on:name`; without a name, an object of listeners.
+    On(Option<Argument<'a>>),
+    Model(Option<Argument<'a>>),
+    Slot(Option<Argument<'a>>),
+    For,
+    If,
+    ElseIf,
+    Else,
+    /// Any other directive that takes an expression.
+    Other,
+}
+
+#[derive(Clone, Copy)]
+struct Argument<'a> {
+    text: &'a str,
+    span: Span,
+    /// `[expression]`
+    is_dynamic: bool,
+}
+
+fn directive<'a>(source: &'a str, attribute: &Attribute) -> Directive<'a> {
+    let name = attribute.name.text(source);
+    let start = attribute.name.start as usize;
+    let argument = |offset: usize| -> Option<Argument<'a>> {
+        let rest = &name[offset..];
+        if let Some(inner) = rest.strip_prefix('[') {
+            let length = inner.rfind(']').unwrap_or(inner.len());
+            let span = Span::new(start + offset + 1, start + offset + 1 + length);
+            return Some(Argument { text: &inner[..length], span, is_dynamic: true });
+        }
+        // Modifiers follow a dot.
+        let length = rest.find('.').unwrap_or(rest.len());
+        let span = Span::new(start + offset, start + offset + length);
+        (length > 0).then(|| Argument { text: &rest[..length], span, is_dynamic: false })
+    };
+    match name.as_bytes().first() {
+        Some(b':') => return Directive::Bind(argument(1)),
+        Some(b'@') => return Directive::On(argument(1)),
+        Some(b'#') => return Directive::Slot(argument(1)),
+        _ => {}
+    }
+    let Some(rest) = name.strip_prefix("v-") else {
+        return Directive::Static;
+    };
+    let length = rest.find([':', '.']).unwrap_or(rest.len());
+    let own = if rest[length..].starts_with(':') { argument(2 + length + 1) } else { None };
+    match &rest[..length] {
+        "bind" => Directive::Bind(own),
+        "on" => Directive::On(own),
+        "model" => Directive::Model(own),
+        "slot" => Directive::Slot(own),
+        "for" => Directive::For,
+        "if" => Directive::If,
+        "else-if" => Directive::ElseIf,
+        "else" => Directive::Else,
+        _ => Directive::Other,
+    }
+}
+
+/// A handler that is a function already, as opposed to statements to run.
+fn is_function(text: &str) -> bool {
+    let text = text.trim();
+    let is_path = text
+        .split(['.', '[', ']'])
+        .all(|part| is_identifier(part.trim_matches(['\'', '"', '?', '!'])) || part.is_empty())
+        && text.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'));
+    let text = text.strip_prefix("async").map_or(text, str::trim_start);
+    let arrow = text.find("=>").is_some_and(|arrow| {
+        let head = text[..arrow].trim();
+        is_identifier(head)
+            || head.starts_with('(')
+                && closers(head).is_some_and(|c| c.is_empty())
+                && !head.contains(';')
+    });
+    is_path || arrow || text.starts_with("function")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Native,
+    Component,
+    /// `<component :is>` and names of no known element.
+    Unknown,
+    Slot,
+    Fragment,
+}
+
+/// The property an attribute sets, if its name is known, and what names it.
+fn property_of(source: &str, attribute: &Attribute, form: Form) -> Option<(String, Span)> {
+    let (name, span) = match directive(source, attribute) {
+        Directive::Static => (attribute.name.text(source).to_string(), attribute.name),
+        Directive::Bind(Some(argument)) if !argument.is_dynamic => {
+            (argument.text.to_string(), argument.span)
+        }
+        Directive::On(Some(argument)) if !argument.is_dynamic => {
+            let name = if argument.text.contains(':') {
+                capitalize(argument.text)
+            } else {
+                capitalize(&camelize(argument.text))
+            };
+            return Some((format!("on{name}"), argument.span));
+        }
+        Directive::Model(argument) if form != Form::Native => match argument {
+            Some(argument) => (argument.text.to_string(), argument.span),
+            None => ("modelValue".to_string(), attribute.name),
+        },
+        _ => return None,
+    };
+    if form == Form::Slot && name == "name" {
+        return None;
+    }
+    // Vue looks up the camel-case name; `aria-` and `data-` attributes keep theirs.
+    let keeps_name = form == Form::Native || name.starts_with("aria-") || name.starts_with("data-");
+    Some((if keeps_name { name } else { camelize(&name) }, span))
+}
+
+impl<'a> Generator<'a> {
+    pub fn new(source: &'a str) -> Generator<'a> {
+        Generator {
+            source,
+            code: Code::default(),
+            expressions: Vec::new(),
+            tags: Vec::new(),
+            slots: Vec::new(),
+            guards: Vec::new(),
+            parent: None,
+            counter: 0,
+        }
+    }
+
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.counter += 1;
+        format!("__VLS_{prefix}{}", self.counter)
+    }
+
+    /// Writes `(expression)`. An expression that would break the code around it is left out.
+    pub fn expression(&mut self, span: Span) {
+        self.code.push("(");
+        self.content(span);
+        self.code.push(")");
+    }
+
+    fn content(&mut self, span: Span) {
+        let text = span.text(self.source);
+        let Some(closers) = closers(text) else {
+            self.code.push("undefined");
+            return;
+        };
+        if text.trim().is_empty() {
+            // Completion needs something to complete: a property of the component.
+            self.code.push(super::CONTEXT);
+            self.code.copy(self.source, span, Feature::All);
+            return;
+        }
+        let start = self.code.len();
+        self.code.copy(self.source, span, Feature::All);
+        self.expressions.push(Expression { start, end: self.code.len() });
+        // A line comment would hide what follows.
+        self.code.push("\n");
+        self.code.push(&closers);
+    }
+
+    /// Writes an expression again, for its effect on types only.
+    fn unmapped(&mut self, text: &str) {
+        let start = self.code.len();
+        self.code.push(text);
+        self.expressions.push(Expression { start, end: self.code.len() });
+    }
+
+    pub fn nodes(&mut self, nodes: &[Node]) {
+        let mut chain: Vec<String> = Vec::new();
+        for node in nodes {
+            match node {
+                Node::Interpolation(span) => {
+                    self.expression(*span);
+                    self.code.push(";\n");
+                }
+                Node::Element(element) => self.conditional(element, &mut chain),
+            }
+        }
+    }
+
+    /// Writes an element with its place in a chain of `v-if`, `v-else-if` and `v-else`.
+    fn conditional(&mut self, element: &Element, chain: &mut Vec<String>) {
+        if element.attributes.iter().any(|a| a.name.text(self.source) == "v-pre") {
+            return;
+        }
+        let mut condition = None;
+        let mut is_else = false;
+        for attribute in &element.attributes {
+            match directive(self.source, attribute) {
+                Directive::If => condition = Some(attribute.value),
+                Directive::ElseIf => {
+                    condition = Some(attribute.value);
+                    is_else = true;
+                }
+                Directive::Else => is_else = true,
+                _ => {}
+            }
+        }
+        if !is_else {
+            chain.clear();
+        }
+        if condition.is_none() && !is_else {
+            self.element(element);
+            return;
+        }
+        let depth = self.guards.len();
+        let is_chained = is_else && !chain.is_empty();
+        if is_chained {
+            // The statement before ends with its block, which this continues.
+            let ending = self.code.text.trim_end().len();
+            self.code.text.truncate(ending);
+            self.code.push(" else ");
+        }
+        self.guards.extend(chain.iter().map(|text| format!("if ({text}\n) return;\n")));
+        match condition {
+            Some(Some(span))
+                if closers(span.text(self.source)).is_some_and(|c| c.is_empty())
+                    && !span.text(self.source).trim().is_empty() =>
+            {
+                self.code.push("if ");
+                self.expression(span);
+                let text = span.text(self.source).to_string();
+                self.guards.push(format!("if (!({text}\n)) return;\n"));
+                chain.push(text);
+            }
+            Some(Some(span)) => {
+                self.code.push("if ");
+                self.expression(span);
+                chain.push("false".to_string());
+            }
+            Some(None) => {
+                self.code.push("if (true)");
+                chain.push("false".to_string());
+            }
+            None => {}
+        }
+        self.code.push(" {\n");
+        self.element(element);
+        self.code.push("}\n");
+        self.guards.truncate(depth);
+        if condition.is_none() {
+            chain.clear();
+        }
+    }
+
+    fn element(&mut self, element: &Element) {
+        let source = self.source;
+        let repeated = element
+            .attributes
+            .iter()
+            .find(|attribute| matches!(directive(source, attribute), Directive::For))
+            .and_then(|attribute| attribute.value);
+        if let Some(value) = repeated {
+            self.repetition(value);
+        }
+        self.code.push("{\n");
+        let parent = self.parent.take();
+        let tag = element.tag.text(source);
+        let form = match tag {
+            "template" => Form::Fragment,
+            "slot" => Form::Slot,
+            "component" => Form::Unknown,
+            _ if is_native(tag) => Form::Native,
+            _ => Form::Component,
+        };
+        // `<template #name="{ item }">` belongs to the component around it.
+        if form == Form::Fragment
+            && let Some(parent) = &parent
+        {
+            self.slot_parameters(element, parent);
+        }
+        let mut own = None;
+        match form {
+            Form::Fragment => self.other_expressions(element, true),
+            Form::Native => {
+                self.code.push("__VLS_native.");
+                self.code.copy(source, element.tag, Feature::Hover);
+                self.properties(element, form);
+                self.code.push(";\n");
+                self.other_expressions(element, false);
+            }
+            Form::Unknown => {
+                self.code.push("__VLS_unknown");
+                self.properties(element, form);
+                self.code.push(";\n");
+                self.other_expressions(element, false);
+            }
+            Form::Component => {
+                let variable = self.fresh("component");
+                self.code.push(&format!("const {variable} = __VLS_use("));
+                let start = self.code.len();
+                self.code.push(PLACEHOLDER);
+                self.tags.push(Tag {
+                    start,
+                    end: self.code.len(),
+                    span: element.tag,
+                    close: element.close_tag,
+                });
+                self.code.push(")");
+                self.properties(element, form);
+                self.code.push(";\n");
+                self.other_expressions(element, false);
+                own = Some(variable);
+            }
+            Form::Slot => {
+                let variable = self.fresh("slot");
+                self.code.push(&format!("var {variable} = __VLS_same"));
+                self.properties(element, form);
+                self.code.push(";\n");
+                let name = match element.value(source, "name") {
+                    Some(name) => Some(name.to_string()),
+                    None if element.attributes.iter().any(|attribute| {
+                        matches!(directive(source, attribute),
+                            Directive::Bind(Some(argument)) if argument.text == "name")
+                    }) =>
+                    {
+                        None
+                    }
+                    None => Some("default".to_string()),
+                };
+                if let Some(name) = name {
+                    self.slots.push(Slot { name, variable });
+                }
+            }
+        }
+        if let Some(own) = &own {
+            self.slot_parameters(element, own);
+        }
+        // A `<template>` with a condition or a loop still belongs to the same component.
+        self.parent = own.or(if form == Form::Fragment { parent.clone() } else { None });
+        self.nodes(&element.children);
+        self.parent = parent;
+        self.code.push("}\n");
+    }
+
+    /// `(item, index) in list`
+    fn repetition(&mut self, value: Span) {
+        let text = value.text(self.source);
+        let separator = [" in ", " of ", "\nin ", "\nof "]
+            .iter()
+            .filter_map(|separator| text.find(separator))
+            .min();
+        let Some(separator) = separator else {
+            // Only the start is written: offer the component's names.
+            self.expression(value);
+            self.code.push(";\n");
+            return;
+        };
+        let start = value.start as usize;
+        let mut alias = Span::new(start, start + separator).trimmed(self.source);
+        let list = Span::new(start + separator + 4, value.end as usize);
+        let alias_text = alias.text(self.source);
+        if alias_text.starts_with('(') && alias_text.ends_with(')') {
+            alias = Span { start: alias.start + 1, end: alias.end - 1 };
+        }
+        if closers(alias.text(self.source)).is_none_or(|closers| !closers.is_empty()) {
+            return;
+        }
+        self.code.push("for (const [");
+        self.code.copy(self.source, alias, Feature::All);
+        self.code.push("] of __VLS_each");
+        self.expression(list);
+        self.code.push(") ");
+    }
+
+    fn slot_parameters(&mut self, element: &Element, component: &str) {
+        for attribute in &element.attributes {
+            let Directive::Slot(argument) = directive(self.source, attribute) else {
+                continue;
+            };
+            let Some(value) = attribute.value.filter(|value| {
+                let text = value.text(self.source);
+                !text.trim().is_empty() && closers(text).is_some_and(|closers| closers.is_empty())
+            }) else {
+                continue;
+            };
+            self.code.push("const ");
+            self.code.copy(self.source, value, Feature::All);
+            self.code.push(&format!(" = __VLS_slot({component}, "));
+            match argument {
+                Some(argument) if argument.is_dynamic => self.expression(argument.span),
+                Some(argument) => self.string(argument.text, argument.span),
+                None => self.code.push("\"default\""),
+            }
+            self.code.push(");\n");
+        }
+    }
+
+    /// Writes a string that is `span` in the source.
+    fn string(&mut self, text: &str, span: Span) {
+        let is_plain = !text.contains(['"', '\\', '\n', '\r']);
+        if is_plain {
+            self.code.push("\"");
+            self.code.mapped(text, span, Kind::VERBATIM, Feature::All);
+            self.code.push("\"");
+        } else {
+            self.code.mapped(&quoted(text), span, Kind::ATOM, Feature::None);
+        }
+    }
+
+    /// Writes the attributes as the argument of a call.
+    fn properties(&mut self, element: &Element, form: Form) {
+        let source = self.source;
+        self.code.push("(");
+        // Problems with the object as a whole, such as a missing property, belong to the tag.
+        self.code.mapped("{", element.tag, Kind::ATOM, Feature::None);
+        for (index, attribute) in element.attributes.iter().enumerate() {
+            let directive = directive(source, attribute);
+            match &directive {
+                Directive::Bind(None) => {
+                    if let Some(value) = attribute.value {
+                        self.code.push(" ...");
+                        self.expression(value);
+                        self.code.push(",");
+                    }
+                    continue;
+                }
+                Directive::Bind(Some(argument)) | Directive::On(Some(argument))
+                    if argument.is_dynamic =>
+                {
+                    self.code.push(" ...{ [String");
+                    self.expression(argument.span);
+                    self.code.push("]: ");
+                    match (&directive, attribute.value) {
+                        (Directive::On(_), Some(value)) => self.handler(value),
+                        (_, Some(value)) => self.expression(value),
+                        _ => self.code.push("undefined"),
+                    }
+                    self.code.push(" },");
+                    continue;
+                }
+                _ => {}
+            }
+            let Some((name, span)) = property_of(source, attribute, form) else {
+                continue;
+            };
+            // Of several with one name, such as `class` and `:class`, the last is the property.
+            let is_repeated = element.attributes[index + 1..].iter().any(|later| {
+                property_of(source, later, form).is_some_and(|(other, _)| other == name)
+            });
+            self.code.push(if is_repeated { " ...{ " } else { " " });
+            self.property_name(&name, span);
+            self.code.push(": ");
+            match (&directive, attribute.value) {
+                (Directive::Static, Some(value)) => self.string(value.text(source), value),
+                (Directive::Static, None) if form == Form::Native => self.code.push("{} as any"),
+                (Directive::Static, None) => self.code.push("true"),
+                (Directive::On(_), Some(value)) => self.handler(value),
+                (Directive::On(_), None) => self.code.push("() => {}"),
+                (_, Some(value)) => self.expression(value),
+                // `:name` is short for `:name="name"`.
+                (_, None) => {
+                    let start = self.code.len();
+                    let variable = camelize(span.text(source));
+                    if variable == span.text(source) && is_identifier(&variable) {
+                        self.code.copy(source, span, Feature::All);
+                        self.expressions.push(Expression { start, end: self.code.len() });
+                    } else if is_identifier(&variable) {
+                        self.unmapped(&variable);
+                    } else {
+                        self.code.push("undefined");
+                    }
+                }
+            }
+            self.code.push(if is_repeated { " }," } else { "," });
+        }
+        let end = Span { start: element.tag.end, end: element.tag.end };
+        self.code.push(" ");
+        self.code.mapped("}", end, Kind::ATOM, Feature::None);
+        self.code.push(")");
+    }
+
+    fn property_name(&mut self, name: &str, span: Span) {
+        let is_same = span.text(self.source) == name;
+        let (kind, features) = if is_same {
+            (Kind::VERBATIM, Feature::All)
+        } else {
+            // An edit would write the name in the wrong form.
+            (Kind::ALIAS, Feature::All.difference(Feature::Rename))
+        };
+        let quote = if is_identifier(name) { "" } else { "\"" };
+        self.code.push(quote);
+        self.code.mapped(name, span, kind, features);
+        self.code.push(quote);
+    }
+
+    fn handler(&mut self, value: Span) {
+        let text = value.text(self.source);
+        if text.trim().is_empty() || is_function(text) {
+            self.expression(value);
+            return;
+        }
+        let guards = self.guards.clone();
+        // An event without arguments takes this, too.
+        self.code.push("(...[$event]) => {\n");
+        for guard in &guards {
+            self.unmapped(guard);
+        }
+        self.content(value);
+        self.code.push("}");
+    }
+
+    /// The expressions of directives that are not properties.
+    fn other_expressions(&mut self, element: &Element, is_fragment: bool) {
+        for attribute in &element.attributes {
+            let Some(value) = attribute.value else {
+                continue;
+            };
+            let is_other = match directive(self.source, attribute) {
+                Directive::Other | Directive::On(None) => true,
+                Directive::Model(_) => is_native(element.tag.text(self.source)),
+                Directive::Bind(_) => is_fragment,
+                _ => false,
+            };
+            if is_other {
+                self.expression(value);
+                self.code.push(";\n");
+            }
+        }
+    }
+}
+
+/// The elements of HTML and SVG that can be written in a template.
+fn is_native(tag: &str) -> bool {
+    const ELEMENTS: &str = " a abbr address area article aside audio b base bdi bdo blockquote body br button canvas \
+caption cite code col colgroup data datalist dd del details dfn dialog div dl dt em embed fieldset figcaption figure \
+footer form h1 h2 h3 h4 h5 h6 head header hgroup hr html i iframe img input ins kbd label legend li link main map mark \
+menu meta meter nav noscript object ol optgroup option output p param picture pre progress q rp rt ruby s samp script \
+search section select small source span strong style sub summary sup table tbody td textarea tfoot th thead time title \
+tr track u ul var video wbr \
+animate animateMotion animateTransform circle clipPath defs desc ellipse feBlend feColorMatrix feComponentTransfer \
+feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB \
+feFuncG feFuncR feGaussianBlur feImage feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting \
+feSpotLight feTile feTurbulence filter foreignObject g image line linearGradient marker mask metadata mpath path \
+pattern polygon polyline radialGradient rect set stop svg switch symbol text textPath tspan use view ";
+    ELEMENTS.split_ascii_whitespace().any(|element| element == tag)
+}

@@ -1,0 +1,33 @@
+[package]
+name = "web_mapper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+categories.workspace = true
+keywords.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Translates component files to TypeScript inside the language server"
+
+[lints]
+workspace = true
+
+[dependencies]
+tsrs_ast.workspace = true
+tsrs_contentmapper.workspace = true
+tsrs_core.workspace = true
+tsrs_parser.workspace = true
+tsrs_scanner.workspace = true
+tsrs_spanmap.workspace = true
+memchr.workspace = true
+rustc-hash.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
