@@ -17,6 +17,9 @@ const LANGUAGES = [
   "less",
 ];
 
+// What the user types to get text inserted, such as a closing tag.
+const AUTO_INSERT = new Set([">", "/", "="]);
+
 /** @type {LanguageClient | undefined} */
 let client;
 
@@ -37,8 +40,65 @@ function createClient() {
         // The project's own code runs only in a workspace the user trusts.
         runExternalCode: vscode.workspace.isTrusted && config.get("runExternalCode", false),
       },
+      middleware: {
+        async provideCompletionItem(document, position, context, token, next) {
+          const result = await next(document, position, context, token);
+          for (const item of Array.isArray(result) ? result : (result?.items ?? [])) {
+            const text = item.insertText?.value ?? "";
+            // The value comes next: suggest it.
+            if (/^[-\w]+: \$0;$|^[-:\w]+="\$0"$/.test(text)) {
+              item.command = { command: "editor.action.triggerSuggest", title: "Suggest" };
+            }
+          }
+          return result;
+        },
+      },
     },
   );
+}
+
+/** Asks the server what to insert after the character that was just typed. */
+async function autoInsert({ document, contentChanges, reason }) {
+  const change = contentChanges[0];
+  const editor = vscode.window.activeTextEditor;
+  if (
+    reason !== undefined ||
+    contentChanges.length !== 1 ||
+    change.rangeLength !== 0 ||
+    !AUTO_INSERT.has(change.text) ||
+    editor?.document !== document ||
+    editor.selections.length !== 1 ||
+    !LANGUAGES.includes(document.languageId) ||
+    !client?.isRunning() ||
+    !vscode.workspace.getConfiguration("web-ls", document).get("autoInsert", true)
+  ) {
+    return;
+  }
+  const { version } = document;
+  // The client tells the server about the change in a listener of its own, which can run after this one.
+  await new Promise(setImmediate);
+  const position = change.range.start.translate(0, 1);
+  let result;
+  try {
+    result = await client.sendRequest("textDocument/_vs_onAutoInsert", {
+      _vs_textDocument: { uri: document.uri.toString() },
+      _vs_position: { line: position.line, character: position.character },
+      _vs_ch: change.text,
+      _vs_options: { tabSize: 2, insertSpaces: true },
+    });
+  } catch {
+    // A server that is restarting has no answer, and typing goes on without one.
+    return;
+  }
+  // The user typed on: the answer is about a text that is gone.
+  if (result && document.version === version && vscode.window.activeTextEditor === editor) {
+    const { range, newText } = result._vs_textEdit;
+    await editor.insertSnippet(
+      new vscode.SnippetString(newText),
+      new vscode.Range(range.start.line, range.start.character, range.end.line, range.end.character),
+      { undoStopBefore: false, undoStopAfter: false },
+    );
+  }
 }
 
 async function start() {
@@ -61,6 +121,7 @@ async function stop() {
 
 exports.activate = async (context) => {
   context.subscriptions.push(
+    vscode.workspace.onDidChangeTextDocument(autoInsert),
     vscode.commands.registerCommand("web-ls.restart", async () => {
       await stop();
       await start();

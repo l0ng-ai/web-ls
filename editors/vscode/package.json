@@ -24,9 +24,74 @@
   ],
   "contributes": {
     "languages": [
-      { "id": "vue", "extensions": [".vue"], "aliases": ["Vue"] },
-      { "id": "svelte", "extensions": [".svelte"], "aliases": ["Svelte"] },
-      { "id": "astro", "extensions": [".astro"], "aliases": ["Astro"] }
+      {
+        "id": "vue",
+        "extensions": [".vue"],
+        "aliases": ["Vue"],
+        "configuration": "./languages/component.json"
+      },
+      {
+        "id": "svelte",
+        "extensions": [".svelte"],
+        "aliases": ["Svelte"],
+        "configuration": "./languages/svelte.json"
+      },
+      {
+        "id": "astro",
+        "extensions": [".astro"],
+        "aliases": ["Astro"],
+        "configuration": "./languages/component.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vue",
+        "scopeName": "text.html.vue",
+        "path": "./syntaxes/vue.tmLanguage.json",
+        "embeddedLanguages": {
+          "meta.embedded.expression": "typescript",
+          "meta.embedded.block.frontmatter": "typescript",
+          "source.js": "javascript",
+          "source.ts": "typescript",
+          "source.tsx": "typescriptreact",
+          "source.js.jsx": "javascriptreact",
+          "source.css": "css",
+          "source.css.scss": "scss",
+          "source.css.less": "less"
+        }
+      },
+      {
+        "language": "svelte",
+        "scopeName": "source.svelte",
+        "path": "./syntaxes/svelte.tmLanguage.json",
+        "embeddedLanguages": {
+          "meta.embedded.expression": "typescript",
+          "meta.embedded.block.frontmatter": "typescript",
+          "source.js": "javascript",
+          "source.ts": "typescript",
+          "source.tsx": "typescriptreact",
+          "source.js.jsx": "javascriptreact",
+          "source.css": "css",
+          "source.css.scss": "scss",
+          "source.css.less": "less"
+        }
+      },
+      {
+        "language": "astro",
+        "scopeName": "source.astro",
+        "path": "./syntaxes/astro.tmLanguage.json",
+        "embeddedLanguages": {
+          "meta.embedded.expression": "typescript",
+          "meta.embedded.block.frontmatter": "typescript",
+          "source.js": "javascript",
+          "source.ts": "typescript",
+          "source.tsx": "typescriptreact",
+          "source.js.jsx": "javascriptreact",
+          "source.css": "css",
+          "source.css.scss": "scss",
+          "source.css.less": "less"
+        }
+      }
     ],
     "commands": [{ "command": "web-ls.restart", "title": "Restart Server", "category": "web-ls" }],
     "configuration": {
@@ -43,6 +108,11 @@
           "default": false,
           "scope": "machine",
           "description": "Let projects run the content mappers they configure."
+        },
+        "web-ls.autoInsert": {
+          "type": "boolean",
+          "default": true,
+          "description": "Close tags and add quotes while typing."
         }
       }
     },
@@ -51,7 +121,12 @@
       "javascript.validate.enable": false,
       "css.validate": false,
       "scss.validate": false,
-      "less.validate": false
+      "less.validate": false,
+      "emmet.includeLanguages": { "vue": "html", "svelte": "html", "astro": "html" },
+      "[vue]": { "editor.linkedEditing": true },
+      "[svelte]": { "editor.linkedEditing": true },
+      "[astro]": { "editor.linkedEditing": true },
+      "[html]": { "editor.linkedEditing": true }
     }
   },
   "dependencies": { "vscode-languageclient": "^9.0.1" }
