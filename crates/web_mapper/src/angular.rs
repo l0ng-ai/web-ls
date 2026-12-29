@@ -171,6 +171,7 @@ fn translate(
         let _ =
             writeln!(writer.code.text, "declare const __VLS_pipe_{name}: __VLS_Pipe<\"{pipe}\">;");
     }
+    let helpers = writer.code.text.len();
     let mut class = "string extends keyof __VLS_Module ? any : ".to_string();
     for name in classes {
         let _ = write!(class, "__VLS_Module extends {{ {name}: infer C }} ? C : ");
@@ -232,7 +233,7 @@ fn translate(
         });
         edits
     });
-    Output { code: code.edited(edits), extension: ".ts", is_checked: true }
+    Output { code: code.edited(edits).without_unused(helpers), extension: ".ts", is_checked: true }
 }
 
 struct Element {

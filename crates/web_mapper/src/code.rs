@@ -1,6 +1,7 @@
 //! Generated TypeScript with the source range each part came from.
 
 use crate::expression::quoted;
+use rustc_hash::FxHashSet;
 use tsrs_core::P;
 use tsrs_spanmap::{Feature, Kind, Segment, SpanMap};
 
@@ -36,6 +37,14 @@ pub const LINK: Feature = Feature::Definition
     .union(Feature::DocumentHighlights)
     .union(Feature::Rename)
     .union(Feature::CallHierarchy);
+
+/// The names that generated code declares, wherever they are in the text.
+fn names(text: &str) -> impl Iterator<Item = &str> {
+    memchr::memmem::find_iter(text.as_bytes(), "__VLS_").map(|start| {
+        let name = &text[start..];
+        &name[..name.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(name.len())]
+    })
+}
 
 /// A part of a replacement.
 #[derive(Clone, Debug)]
@@ -120,6 +129,42 @@ impl Code {
         }
         let to_source = |position: u32| segment.original_start + (position - segment.virtual_start);
         Some((Span { start: to_source(start), end: to_source(end) }, segment.features))
+    }
+
+    /// Leaves out the declarations at the start, one on each line up to `end`, that nothing uses: the checker looks at
+    /// all of them after every edit, and some go through the types of the whole DOM.
+    #[must_use]
+    pub fn without_unused(mut self, end: usize) -> Code {
+        let (declarations, code) = self.text.split_at(end);
+        let mut used: FxHashSet<&str> = names(code).collect();
+        let lines: Vec<&str> = declarations.split_inclusive('\n').collect();
+        let mut is_kept = vec![false; lines.len()];
+        // One that is kept can use others, before or after it.
+        loop {
+            let mut has_changed = false;
+            for (line, is_kept) in lines.iter().zip(&mut is_kept) {
+                if !*is_kept && names(line).next().is_none_or(|name| used.contains(name)) {
+                    *is_kept = true;
+                    has_changed = true;
+                    used.extend(names(line));
+                }
+            }
+            if !has_changed {
+                break;
+            }
+        }
+        let mut text = String::with_capacity(self.text.len());
+        text.extend(
+            lines.iter().zip(is_kept).filter(|(_, is_kept)| *is_kept).map(|(line, _)| *line),
+        );
+        let removed = (end - text.len()) as u32;
+        text.push_str(code);
+        self.text = text;
+        for segment in &mut self.segments {
+            segment.virtual_start -= removed;
+            segment.virtual_end -= removed;
+        }
+        self
     }
 
     /// Applies edits that do not overlap. A copied segment around an edit is split.
