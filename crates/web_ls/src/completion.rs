@@ -2,7 +2,7 @@ use tsrs_ast::{self as ast, Kind, SourceFile};
 use tsrs_core::P;
 use tsrs_lsproto::{self as lsproto, CompletionItemKind};
 use web_index::{FileKind, css_module_binding};
-use web_syntax::css::{Dialect, NodeKind};
+use web_syntax::css::{self, Dialect, NodeKind};
 use web_syntax::{NameKind, Role, Span, html};
 
 use crate::Workspace;
@@ -160,6 +160,16 @@ impl Workspace {
             }
         };
 
+        if let Some(span) = css::unfinished_important(source, style.dialect, &style.sheet, position)
+        {
+            let span = span.shifted(style.start);
+            let mut items = Self::items(document, span.start, span.end);
+            items.add("!important", CompletionItemKind::KEYWORD);
+            return items.response();
+        }
+        if sigil == Some('!') {
+            return from(start).response();
+        }
         let variable_sigil = match style.dialect {
             Dialect::Css => None,
             Dialect::Scss => Some('$'),

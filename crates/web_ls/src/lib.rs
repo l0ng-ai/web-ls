@@ -206,6 +206,9 @@ impl Workspace {
     }
 }
 
+/// Starts `!important` in a stylesheet.
+const IMPORTANT: &str = "!";
+
 impl Extension for WebExtension {
     fn initialize(&self, capabilities: &mut lsproto::ServerCapabilities) {
         let encoding = match capabilities.position_encoding {
@@ -219,6 +222,9 @@ impl Extension for WebExtension {
             .and_then(|provider| provider.code_action_options.as_mut())
         {
             options.code_action_kinds.get_or_insert_default().extend(web_refactor::KINDS);
+        }
+        if let Some(provider) = &mut capabilities.completion_provider {
+            provider.trigger_characters.get_or_insert_default().push(IMPORTANT.to_string());
         }
         // Renaming a component updates its imports, like renaming a script.
         if let Some(registration) = capabilities
@@ -416,6 +422,23 @@ impl Extension for WebExtension {
         params: &lsproto::CompletionParams,
     ) -> Result<Option<lsproto::CompletionResponse>, Error> {
         let uri = &params.text_document.uri;
+        // Everywhere else it negates something, and typing it asks for nothing.
+        let is_important = params
+            .context
+            .as_ref()
+            .is_some_and(|context| context.trigger_character.as_deref() == Some(IMPORTANT));
+        if is_important {
+            let style = self.document(ls, uri).filter(|(_, document)| {
+                document.style_at(document.offset(params.position)).is_some()
+            });
+            return Ok(Some(style.map_or_else(
+                || lsproto::CompletionResponse {
+                    list: Some(lsproto::CompletionList::default()),
+                    ..Default::default()
+                },
+                |(workspace, document)| workspace.completion(&document, params.position),
+            )));
+        }
         let link = self.link_document(ls, uri, params.position);
         if let Some(pages) = link
             .and_then(|(workspace, document)| workspace.complete_route(&document, params.position))

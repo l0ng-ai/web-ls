@@ -313,7 +313,7 @@ impl Lexer<'_> {
     }
 }
 
-pub fn parse(source: &str, dialect: Dialect) -> Stylesheet {
+fn lex(source: &str, dialect: Dialect) -> Lexer<'_> {
     let mut lexer = Lexer {
         source,
         bytes: source.as_bytes(),
@@ -323,6 +323,48 @@ pub fn parse(source: &str, dialect: Dialect) -> Stylesheet {
         errors: Vec::new(),
     };
     lexer.run();
+    lexer
+}
+
+/// The `!` before `offset` with what is written of `important`, if a declaration's value can have that there.
+pub fn unfinished_important(
+    source: &str,
+    dialect: Dialect,
+    sheet: &Stylesheet,
+    offset: u32,
+) -> Option<Span> {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    let before = source[..offset as usize].trim_end_matches(word).trim_end();
+    let bang = before.strip_suffix('!')?.len() as u32;
+    let declaration = sheet.declaration_at(bang).filter(|node| node.name.end < bang)?;
+    let tokens = lex(source, dialect).tokens;
+    // In a comment, a string or an unquoted URL it is no token.
+    let index = tokens.iter().position(|token| token.is(b'!') && token.span.start == bang)?;
+    let first = tokens.partition_point(|token| token.span.start < declaration.value.start);
+    let value = tokens.get(first..index).filter(|value| !value.is_empty())?;
+    let count = |delims: [u8; 2]| {
+        value.iter().filter(|token| delims.iter().any(|&delim| token.is(delim))).count()
+    };
+    if count(*b"([") != count(*b")]") {
+        return None;
+    }
+    let is_important = |pair: &[Token]| {
+        pair[0].is(b'!') && pair[1].span.text(source).eq_ignore_ascii_case("important")
+    };
+    // Without a semicolon the next line is a part of this declaration for the parser, up to its colon.
+    let rest = tokens[index..].iter().position(|token| token.is(b';') || token.is(b':'));
+    let end = rest.map_or(tokens.len(), |rest| index + rest);
+    if tokens[first..end].windows(2).any(is_important) {
+        return None;
+    }
+    let written = tokens
+        .get(index + 1)
+        .filter(|token| token.kind == TokenKind::Ident && token.span.touches(offset));
+    Some(Span { start: bang, end: written.map_or(offset, |token| token.span.end) })
+}
+
+pub fn parse(source: &str, dialect: Dialect) -> Stylesheet {
+    let lexer = lex(source, dialect);
     let mut parser = Parser {
         source,
         dialect,

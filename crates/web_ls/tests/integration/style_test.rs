@@ -162,6 +162,79 @@ fn style_completion() {
 }
 
 #[test]
+fn important() {
+    let trigger = r#","context":{"triggerKind":2,"triggerCharacter":"!"}"#;
+    let complete = |file: &str, source: &str, extra: &str| {
+        let project = Project::new(&[(file, source)]);
+        let response: lsproto::CompletionResponse =
+            project.typed(Method::TEXT_DOCUMENT_COMPLETION, extra);
+        let text = source.replace("/*|*/", "");
+        let results: Vec<String> = response
+            .list
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| {
+                let edit = item.text_edit.unwrap().text_edit.unwrap();
+                let line = text.lines().nth(edit.range.start.line as usize).unwrap();
+                let (start, end) = (edit.range.start.character, edit.range.end.character);
+                format!("{}{}{}", &line[..start as usize], edit.new_text, &line[end as usize..])
+            })
+            .collect();
+        project.close();
+        results
+    };
+    for (before, after) in
+        [("", ""), ("<style>\n", "\n</style>\n"), ("<style lang=\"scss\">\n", "\n</style>\n")]
+    {
+        let files: &[&str] = if before.is_empty() {
+            &["a.css", "a.scss", "a.less"]
+        } else {
+            &["a.vue", "a.svelte", "a.astro"]
+        };
+        for file in files {
+            for typed in ["!/*|*/", "!i/*|*/", "!impo/*|*/", "!im/*|*/po", "! imp/*|*/"] {
+                for extra in ["", trigger] {
+                    let source = format!("{before}.a {{ color: red {typed}; }}{after}");
+                    assert_eq!(
+                        complete(file, &source, extra),
+                        [".a { color: red !important; }"],
+                        "{file}: {source}"
+                    );
+                }
+            }
+        }
+    }
+    // The next declaration has one of its own, and this one no semicolon yet.
+    assert_eq!(
+        complete("a.css", ".a {\n  color: red !/*|*/\n  width: 1px !important;\n}\n", ""),
+        ["  color: red !important"]
+    );
+    assert_eq!(
+        complete("a.scss", ".a { width: calc(#{$b} * 2) !/*|*/ }", ""),
+        [".a { width: calc(#{$b} * 2) !important }"]
+    );
+    for (file, source) in [
+        ("a.css", ".a { color: red !important/*|*/; }"),
+        ("a.css", ".a { color: red !/*|*/important; }"),
+        ("a.css", ".a { color: red !/*|*/ !important; }"),
+        ("a.css", ".a { color: red !important !/*|*/; }"),
+        ("a.css", ".a { color: !/*|*/; }"),
+        ("a.css", ".a { color: var(--b !/*|*/); }"),
+        ("a.css", ".a { color: red /* !/*|*/ */; }"),
+        ("a.scss", ".a { color: red; // b: c !/*|*/\n}"),
+        ("a.css", ".a { content: 'b !/*|*/'; }"),
+        ("a.css", ".a !/*|*/ { color: red; }"),
+        ("a.scss", ".a { &:hover !/*|*/ { color: red; } }"),
+        ("a.css", "@media (width: 1px) !/*|*/ { }"),
+        ("a.ts", "const a = !/*|*/"),
+        ("a.vue", "<template>{{ !/*|*/ }}</template>\n"),
+    ] {
+        assert_eq!(complete(file, source, trigger), Vec::<String>::new(), "{source}");
+    }
+}
+
+#[test]
 fn diagnostics_follow_edits() {
     let mut project = Project::new(&[("a.css", ".a { color: red /*<*/}/*>*/\n")]);
     let messages = |project: &Project| -> Vec<String> {
