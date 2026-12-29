@@ -15,6 +15,7 @@ const INITIALIZE_PARAMS: &str = r#"{
     "processId": null,
     "rootUri": "file:///p",
     "capabilities": {
+        "textDocument": { "completion": { "completionItem": { "snippetSupport": true } } },
         "workspace": { "workspaceEdit": { "documentChanges": true, "resourceOperations": ["create"] } }
     }
 }"#;
@@ -180,6 +181,47 @@ impl Project {
 
     pub fn typed<T: Json>(&self, method: Method, extra: &str) -> T {
         T::from_json(&self.request(method, extra).expect("the request failed")).expect("bad result")
+    }
+
+    /// The text that is inserted after `character` was typed.
+    pub fn auto_insert(&self, character: &str) -> Option<String> {
+        let start = position(self.text(&self.path), self.start);
+        let params = format!(
+            r#"{{"_vs_textDocument":{{"uri":"{}"}},"_vs_position":{{"line":{},"character":{}}},"_vs_ch":"{character}","_vs_options":{{"tabSize":2,"insertSpaces":true}}}}"#,
+            self.uri(),
+            start.line,
+            start.character
+        );
+        let method = lsproto::TEXT_DOCUMENT_VS_ON_AUTO_INSERT_INFO.method;
+        let response = self.client.send_raw_request(method, &params);
+        lsproto::VSOnAutoInsertResponse::from_json(&response.result?)
+            .unwrap()
+            .vs_on_auto_insert_response_item
+            .map(|item| item.vs_text_edit.new_text)
+    }
+
+    pub fn resolve(&self, item: &lsproto::CompletionItem) -> lsproto::CompletionItem {
+        let params = tsrs_core::json::marshal(&item.to_json()).unwrap();
+        let response = self.client.send_raw_request(Method::COMPLETION_ITEM_RESOLVE, &params);
+        lsproto::CompletionItem::from_json(&response.result.expect("no result")).unwrap()
+    }
+
+    /// The text of the selection ranges at the cursor, the smallest first.
+    pub fn selections(&self) -> Vec<String> {
+        let text = self.text(&self.path);
+        let start = position(text, self.start);
+        let extra =
+            format!(r#","positions":[{{"line":{},"character":{}}}]"#, start.line, start.character);
+        let response: lsproto::SelectionRangeResponse =
+            self.typed(Method::TEXT_DOCUMENT_SELECTION_RANGE, &extra);
+        let mut selected = Vec::new();
+        let mut current = response.selection_ranges.unwrap().into_iter().next().map(Box::new);
+        while let Some(range) = current {
+            let span = offset(text, range.range.start)..offset(text, range.range.end);
+            selected.push(text[span].to_string());
+            current = range.parent;
+        }
+        selected
     }
 
     /// `file:text` of each location, sorted.

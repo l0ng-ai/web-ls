@@ -11,4 +11,5 @@ mod routes_test;
 mod style_test;
 mod svelte_test;
 mod tailwind_test;
+mod typing_test;
 mod vue_test;

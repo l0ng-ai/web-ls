@@ -524,6 +524,34 @@ impl Index {
         matches.next().is_none().then(|| Arc::clone(only))
     }
 
+    /// The names of a kind that markup and scripts use, whether a stylesheet has them or not.
+    pub fn used_names(&self, kind: NameKind) -> Vec<Box<str>> {
+        self.refresh();
+        let state = self.state.read().unwrap();
+        let mut names: Vec<Box<str>> = state
+            .files
+            .values()
+            .flat_map(|file| &file.facts)
+            .filter(|fact| fact.kind == kind && fact.role == Role::Use && fact.import.is_none())
+            .map(|fact| fact.name.clone())
+            .collect();
+        drop(state);
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// The indexed files with an extension, such as `.vue`.
+    pub fn files_with_extension(&self, extension: &str) -> Vec<Arc<str>> {
+        self.refresh();
+        let state = self.state.read().unwrap();
+        let mut paths: Vec<Arc<str>> =
+            state.files.keys().filter(|path| path.ends_with(extension)).cloned().collect();
+        drop(state);
+        paths.sort_unstable();
+        paths
+    }
+
     /// Definitions of a kind, by name, for completion. Classes that only one file can see are left out.
     pub fn defined_names(&self, kind: NameKind, visible_from: &Arc<str>) -> Vec<Box<str>> {
         self.refresh();

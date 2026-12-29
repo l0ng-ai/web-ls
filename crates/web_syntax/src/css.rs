@@ -326,6 +326,41 @@ fn lex(source: &str, dialect: Dialect) -> Lexer<'_> {
     lexer
 }
 
+/// Whether the offset is in a comment.
+pub fn is_comment(source: &str, dialect: Dialect, offset: u32) -> bool {
+    let bytes = source.as_bytes();
+    let offset = offset as usize;
+    // The last opening before the offset that is not in a string or in another comment.
+    let mut lexer =
+        Lexer { source, bytes, pos: 0, dialect, tokens: Vec::new(), errors: Vec::new() };
+    while let Some(found) = bytes[lexer.pos..].iter().position(|b| matches!(b, b'/' | b'"' | b'\''))
+    {
+        let start = lexer.pos + found;
+        if start >= offset {
+            return false;
+        }
+        lexer.pos = start;
+        match (bytes[start], lexer.peek(1)) {
+            (b'/', b'*') => {
+                lexer.block_comment();
+                if lexer.pos > offset || lexer.pos == bytes.len() && !source.ends_with("*/") {
+                    return true;
+                }
+            }
+            (b'/', b'/') if dialect != Dialect::Css && !source[..start].ends_with(':') => {
+                lexer.pos = memchr::memchr2(b'\n', b'\r', &bytes[start..])
+                    .map_or(bytes.len(), |i| start + i);
+                if lexer.pos >= offset {
+                    return true;
+                }
+            }
+            (quote @ (b'"' | b'\''), _) => lexer.string(quote),
+            _ => lexer.pos += 1,
+        }
+    }
+    false
+}
+
 /// The `!` before `offset` with what is written of `important`, if a declaration's value can have that there.
 pub fn unfinished_important(
     source: &str,

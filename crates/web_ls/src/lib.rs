@@ -6,15 +6,21 @@
 
 mod color;
 mod completion;
+mod component;
 mod data;
 mod document;
 mod features;
+mod items;
 mod lint;
-mod markup;
+mod markup_completion;
+mod paths;
 mod rename;
 mod routes;
+mod structure;
+mod style_completion;
 mod tailwind;
 mod template;
+mod vocabulary;
 
 use std::sync::{Arc, OnceLock};
 
@@ -26,6 +32,7 @@ use tsrs_project::BuiltinContentMappers;
 use tsrs_vfs::FS;
 use web_index::{FileKind, Index, is_plain_script, is_relevant};
 use web_syntax::PositionEncoding;
+use web_syntax::markup::Language;
 
 use crate::document::Document;
 
@@ -33,6 +40,7 @@ use crate::document::Document;
 pub struct WebExtension {
     encoding: OnceLock<PositionEncoding>,
     index: OnceLock<Arc<Index>>,
+    snippets: OnceLock<bool>,
 }
 
 /// What the features work with.
@@ -40,6 +48,8 @@ pub struct WebExtension {
 pub(crate) struct Workspace {
     pub index: Arc<Index>,
     pub encoding: PositionEncoding,
+    /// Whether the client can place the cursor inside of completed text.
+    pub snippets: bool,
 }
 
 impl WebExtension {
@@ -51,6 +61,7 @@ impl WebExtension {
         Some(Workspace {
             index: Arc::clone(self.index.get()?),
             encoding: self.encoding.get().copied().unwrap_or(PositionEncoding::Utf16),
+            snippets: self.snippets.get().copied().unwrap_or_default(),
         })
     }
 
@@ -117,12 +128,14 @@ fn is_angular_template(workspace: &Workspace, path: &str) -> bool {
     })
 }
 
-/// `textDocument.uri` of any request's params.
+/// `textDocument.uri` of any request's params; `_vs_onAutoInsert` has a name of its own for it.
 fn uri_of(params: Option<&Value>) -> Option<DocumentUri> {
     let Value::Object(params) = params? else {
         return None;
     };
-    let Value::Object(document) = params.get("textDocument")? else {
+    let Value::Object(document) =
+        params.get("textDocument").or_else(|| params.get("_vs_textDocument"))?
+    else {
         return None;
     };
     let Value::String(uri) = document.get("uri")? else {
@@ -197,17 +210,56 @@ impl Workspace {
             }
             Method::TEXT_DOCUMENT_COMPLETION => {
                 let params = req.unmarshal_params::<lsproto::CompletionParams>()?;
-                self.completion(&document, params.position).to_json()
+                let trigger = params
+                    .context
+                    .as_ref()
+                    .and_then(|context| context.trigger_character.as_deref());
+                self.completion(&document, params.position, trigger, None).response().to_json()
             }
             Method::TEXT_DOCUMENT_DOCUMENT_SYMBOL => self.symbols(&document).to_json(),
-            Method::TEXT_DOCUMENT_FOLDING_RANGE => self.folding_ranges(&document).to_json(),
+            Method::TEXT_DOCUMENT_FOLDING_RANGE => {
+                let folding_ranges = Some(self.folding_ranges(&document));
+                lsproto::FoldingRangeResponse { folding_ranges }.to_json()
+            }
+            Method::TEXT_DOCUMENT_SELECTION_RANGE
+            | Method::TEXT_DOCUMENT_LINKED_EDITING_RANGE
+            | AUTO_INSERT => structural(&document, req)?.unwrap_or_default(),
             _ => Value::Null,
         })
     }
 }
 
-/// Starts `!important` in a stylesheet.
-const IMPORTANT: &str = "!";
+/// Characters that ask for completion in styles and markup only: `!important`, `color:`, `&nbsp;`, `var(`, `*ngIf`,
+/// `[value]`, `v-`.
+const TRIGGERS: [&str; 7] = ["!", ":", "&", "(", "*", "[", "-"];
+
+const AUTO_INSERT: Method = lsproto::TEXT_DOCUMENT_VS_ON_AUTO_INSERT_INFO.method;
+
+/// Answers what the text alone decides. None if it is not about markup or styles.
+fn structural(document: &Document, req: &RequestMessage) -> Result<Option<Value>, Error> {
+    let is_component = !is_owned(&document.path);
+    Ok(match req.method {
+        Method::TEXT_DOCUMENT_LINKED_EDITING_RANGE => {
+            let params = req.unmarshal_params::<lsproto::LinkedEditingRangeParams>()?;
+            structure::linked_ranges(document, params.position).map(|found| found.to_json())
+        }
+        AUTO_INSERT => {
+            let params = req.unmarshal_params::<lsproto::VSOnAutoInsertParams>()?;
+            structure::auto_insert(document, params.vs_position, &params.vs_ch)
+                .map(|found| found.to_json())
+        }
+        Method::TEXT_DOCUMENT_DOCUMENT_HIGHLIGHT => {
+            let params = req.unmarshal_params::<lsproto::DocumentHighlightParams>()?;
+            structure::tag_highlights(document, params.position).map(|found| found.to_json())
+        }
+        Method::TEXT_DOCUMENT_SELECTION_RANGE => {
+            let params = req.unmarshal_params::<lsproto::SelectionRangeParams>()?;
+            (!is_component || structure::is_in_markup(document, &params.positions))
+                .then(|| structure::selection_ranges(document, &params.positions).to_json())
+        }
+        _ => None,
+    })
+}
 
 impl Extension for WebExtension {
     fn initialize(&self, capabilities: &mut lsproto::ServerCapabilities) {
@@ -224,7 +276,7 @@ impl Extension for WebExtension {
             options.code_action_kinds.get_or_insert_default().extend(web_refactor::KINDS);
         }
         if let Some(provider) = &mut capabilities.completion_provider {
-            provider.trigger_characters.get_or_insert_default().push(IMPORTANT.to_string());
+            provider.trigger_characters.get_or_insert_default().extend(TRIGGERS.map(String::from));
         }
         // Renaming a component updates its imports, like renaming a script.
         if let Some(registration) = capabilities
@@ -239,6 +291,7 @@ impl Extension for WebExtension {
             registration.filters.push(lsproto::FileOperationFilter { pattern, ..filter });
         }
         capabilities.color_provider = Json::from_json(&Value::Bool(true)).ok();
+        capabilities.document_link_provider = Some(lsproto::DocumentLinkOptions::default());
     }
 
     fn initialized(&self, workspace_roots: &[String], fs: Arc<dyn FS>) {
@@ -282,18 +335,18 @@ impl Extension for WebExtension {
         }
     }
 
-    fn dispatch(&self, _ctx: &Context, req: &RequestMessage) -> Result<Dispatch, Error> {
+    fn dispatch(&self, ctx: &Context, req: &RequestMessage) -> Result<Dispatch, Error> {
         if req.method == Method::COMPLETION_ITEM_RESOLVE {
-            // Items of this crate are complete and carry no data.
-            let ours =
-                matches!(&req.params, Some(Value::Object(item)) if item.get("data").is_none());
             let item = req.params.clone().unwrap_or_default();
-            return Ok(if ours {
-                Dispatch::Respond(Box::new(move || Ok(item)))
-            } else {
-                Dispatch::Pass
+            return Ok(match items::resolve(&item) {
+                Some(item) => Dispatch::Respond(Box::new(move || Ok(item))),
+                None => Dispatch::Pass,
             });
         }
+        self.snippets.get_or_init(|| {
+            let client = lsproto::get_client_capabilities(ctx);
+            client.text_document.completion.completion_item.snippet_support
+        });
         let (Some(workspace), Some(uri)) = (self.workspace(), uri_of(req.params.as_ref())) else {
             return Ok(Dispatch::Pass);
         };
@@ -320,7 +373,31 @@ impl Extension for WebExtension {
                 ))
             })));
         }
+        if req.method == lsproto::TEXT_DOCUMENT_DOCUMENT_LINK_INFO.method {
+            return Ok(Dispatch::Respond(Box::new(move || {
+                let document = FileKind::from_path(&path)
+                    .filter(|kind| *kind != FileKind::Script)
+                    .and_then(|_| workspace.document(&path));
+                let links = document.map(|document| workspace.links(&document));
+                Ok(links.unwrap_or_else(|| Value::Array(Vec::new())))
+            })));
+        }
         if !is_owned(&path) || is_angular_template(&workspace, &path) {
+            // Decided here: what is not about markup is TypeScript's to answer.
+            let is_structural = matches!(
+                req.method,
+                Method::TEXT_DOCUMENT_LINKED_EDITING_RANGE
+                    | Method::TEXT_DOCUMENT_DOCUMENT_HIGHLIGHT
+                    | Method::TEXT_DOCUMENT_SELECTION_RANGE
+                    | AUTO_INSERT
+            );
+            if is_structural
+                && Language::from_path(&path).is_some()
+                && let Some(document) = workspace.document(&path)
+                && let Some(answer) = structural(&document, req)?
+            {
+                return Ok(Dispatch::Respond(Box::new(move || Ok(answer))));
+            }
             return Ok(Dispatch::Pass);
         }
         if req.id.is_none() {
@@ -417,27 +494,21 @@ impl Extension for WebExtension {
 
     fn completion(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         ls: &LanguageService,
         params: &lsproto::CompletionParams,
     ) -> Result<Option<lsproto::CompletionResponse>, Error> {
         let uri = &params.text_document.uri;
-        // Everywhere else it negates something, and typing it asks for nothing.
-        let is_important = params
-            .context
-            .as_ref()
-            .is_some_and(|context| context.trigger_character.as_deref() == Some(IMPORTANT));
-        if is_important {
-            let style = self.document(ls, uri).filter(|(_, document)| {
-                document.style_at(document.offset(params.position)).is_some()
-            });
-            return Ok(Some(style.map_or_else(
-                || lsproto::CompletionResponse {
-                    list: Some(lsproto::CompletionList::default()),
-                    ..Default::default()
-                },
-                |(workspace, document)| workspace.completion(&document, params.position),
-            )));
+        let trigger =
+            params.context.as_ref().and_then(|context| context.trigger_character.as_deref());
+        // In a script these characters ask for nothing.
+        let is_own = trigger.is_some_and(|trigger| TRIGGERS.contains(&trigger));
+        let nothing = || lsproto::CompletionResponse {
+            list: Some(lsproto::CompletionList::default()),
+            ..Default::default()
+        };
+        if is_own && path_of(uri).is_some_and(|path| Language::from_path(&path).is_none()) {
+            return Ok(Some(nothing()));
         }
         let link = self.link_document(ls, uri, params.position);
         if let Some(pages) = link
@@ -452,9 +523,25 @@ impl Extension for WebExtension {
             let (_, file) = ls.get_program_and_file(uri);
             return Ok(workspace.script_completion(&document, file, params.position));
         }
-        // A component file: only its styles and class attributes are ours.
-        let response = workspace.completion(&document, params.position);
-        Ok(response.list.as_ref().is_some_and(|list| !list.items.is_empty()).then_some(response))
+        let interface = |position| component::interface(ctx, ls, uri, position);
+        let items = workspace.completion(&document, params.position, trigger, Some(&interface));
+        // Expressions are TypeScript's.
+        Ok(match items.list.is_empty() {
+            false => Some(items.response()),
+            true if is_own => Some(nothing()),
+            true => None,
+        })
+    }
+
+    fn folding_ranges(&self, uri: &DocumentUri, ranges: &mut Vec<lsproto::FoldingRange>) {
+        let document = path_of(uri)
+            .filter(|path| Language::from_path(path).is_some())
+            .and_then(|path| self.workspace()?.document(&path));
+        if let (Some(workspace), Some(document)) = (self.workspace(), document) {
+            ranges.extend(workspace.folding_ranges(&document));
+            ranges.sort_by_key(|range| (range.start_line, std::cmp::Reverse(range.end_line)));
+            ranges.dedup_by_key(|range| range.start_line);
+        }
     }
 
     fn shutdown(&self) {

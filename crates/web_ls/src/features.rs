@@ -8,10 +8,13 @@ use tsrs_ls::lsconv::file_name_to_document_uri;
 use tsrs_lsproto::{self as lsproto, Error, ErrorCode};
 use web_index::{FileKind, Occurrences, definition_source};
 use web_syntax::css::{Dialect, NodeKind};
+use web_syntax::markup::{self, Language, Place};
 use web_syntax::{Fact, NameKind, Role, Span};
 
 use crate::Workspace;
+use crate::data;
 use crate::document::{Document, Style};
+use crate::{is_angular_template, items, structure, vocabulary};
 
 /// Definitions shown when hovering a name that has many.
 const MAX_HOVER_DEFINITIONS: usize = 3;
@@ -137,6 +140,9 @@ impl Workspace {
         document: &Document,
         position: lsproto::Position,
     ) -> lsproto::DocumentHighlightResponse {
+        if let Some(tags) = structure::tag_highlights(document, position) {
+            return tags;
+        }
         let highlights = self
             .index
             .name_at(&document.path, document.offset(position))
@@ -158,7 +164,7 @@ impl Workspace {
         position: lsproto::Position,
     ) -> Option<lsproto::Hover> {
         let Some((fact, occurrences)) = self.occurrences_at(document, position) else {
-            return self.utility_hover(document, position);
+            return self.language_hover(document, position);
         };
         let mut value = String::new();
         let definitions = occurrences.iter().flat_map(|file| {
@@ -176,9 +182,70 @@ impl Workspace {
             let _ = write!(value, "{name}\n```scss\n{source}\n```\n");
         }
         if value.is_empty() {
-            return self.utility_hover(document, position);
+            return self.language_hover(document, position);
         }
         Some(markdown_hover(value, document.range(fact.span)))
+    }
+
+    /// What a name of CSS, HTML or the framework means, or the CSS of a utility class.
+    fn language_hover(
+        &self,
+        document: &Document,
+        position: lsproto::Position,
+    ) -> Option<lsproto::Hover> {
+        let offset = document.offset(position);
+        let (span, value) = match document.style_at(offset) {
+            Some(style) => {
+                let at = offset - style.start;
+                let (span, key) = style_key(&style, at);
+                (span.shifted(style.start), items::explain(&key))
+            }
+            None => self.markup_help(document, offset).unwrap_or_default(),
+        };
+        match value {
+            Some(value) => Some(markdown_hover(value, document.range(span))),
+            None => self.utility_hover(document, position),
+        }
+    }
+
+    fn markup_help(&self, document: &Document, offset: u32) -> Option<(Span, Option<String>)> {
+        let language = Language::from_path(&document.path)?;
+        let text = &*document.text;
+        let tree = markup::parse(text, language);
+        let is_angular = language == Language::Html && is_angular_template(self, &document.path);
+        Some(match tree.place(text, offset)? {
+            Place::Tag(name) | Place::ClosingTag(name) => {
+                let tag = name.text(text);
+                let own = vocabulary::elements(language, is_angular)
+                    .iter()
+                    .find(|word| word.name == tag)
+                    .map(vocabulary::Word::documentation);
+                (name, own.or_else(|| items::explain(&format!("tag:{tag}"))))
+            }
+            Place::Attribute { element, name, .. } if !name.is_empty() => {
+                let tag = tree.elements[element as usize].tag.text(text);
+                let own = name.text(text);
+                let block = vocabulary::block_attributes(language, tag)
+                    .iter()
+                    .find(|word| word.name == own)
+                    .map(vocabulary::Word::documentation);
+                let is_native = data::html().tag(tag).is_some();
+                let plain = own.trim_start_matches(':');
+                let help = block
+                    .or_else(|| {
+                        is_native.then(|| items::explain(&format!("attribute:{tag}:{plain}")))?
+                    })
+                    // The properties and events of a component are TypeScript's to explain.
+                    .or_else(|| {
+                        let is_bound = own.starts_with([':', '@']);
+                        let is_known = language != Language::Html || is_angular;
+                        (is_known && (is_native || !is_bound))
+                            .then(|| items::explain(&format!("directive:{own}")))?
+                    });
+                (name, help)
+            }
+            _ => return None,
+        })
     }
 
     /// The CSS of a Tailwind class.
@@ -280,28 +347,27 @@ impl Workspace {
 
     #[expect(clippy::unused_self, reason = "Every feature is a method of the workspace.")]
     pub(crate) fn symbols(&self, document: &Document) -> lsproto::DocumentSymbolResponse {
-        let symbols = document.styles().iter().flat_map(|style| outline(document, style)).collect();
+        let is_html = Language::from_path(&document.path) == Some(Language::Html);
+        let mut symbols = if is_html { structure::element_symbols(document) } else { Vec::new() };
+        symbols.extend(document.styles().iter().flat_map(|style| outline(document, style)));
         lsproto::DocumentSymbolResponse { document_symbols: Some(symbols), ..Default::default() }
     }
 
     #[expect(clippy::unused_self, reason = "Every feature is a method of the workspace.")]
-    pub(crate) fn folding_ranges(&self, document: &Document) -> lsproto::FoldingRangeResponse {
-        let ranges = document
-            .styles()
-            .iter()
-            .flat_map(|style| {
-                style.sheet.nodes.iter().filter_map(|node| {
-                    let range = document.range(node.body?.shifted(style.start));
-                    // The line of the closing brace stays visible.
-                    (range.end.line > range.start.line + 1).then(|| lsproto::FoldingRange {
-                        start_line: range.start.line,
-                        end_line: range.end.line - 1,
-                        ..Default::default()
-                    })
+    pub(crate) fn folding_ranges(&self, document: &Document) -> Vec<lsproto::FoldingRange> {
+        let styles = document.styles();
+        let styles = styles.iter().flat_map(|style| {
+            style.sheet.nodes.iter().filter_map(|node| {
+                let range = document.range(node.body?.shifted(style.start));
+                // The line of the closing brace stays visible.
+                (range.end.line > range.start.line + 1).then(|| lsproto::FoldingRange {
+                    start_line: range.start.line,
+                    end_line: range.end.line - 1,
+                    ..Default::default()
                 })
             })
-            .collect();
-        lsproto::FoldingRangeResponse { folding_ranges: Some(ranges) }
+        });
+        structure::markup_folding(document).into_iter().chain(styles).collect()
     }
 }
 
@@ -311,6 +377,45 @@ pub fn language_id(dialect: Dialect) -> &'static str {
         Dialect::Scss => "scss",
         Dialect::Less => "less",
     }
+}
+
+/// The name at an offset of the style, with the key of its description.
+fn style_key(style: &Style, offset: u32) -> (Span, String) {
+    let source = style.source;
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    let start = source[..offset as usize].trim_end_matches(is_word).len();
+    let rest = &source[offset as usize..];
+    let end = offset as usize + rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+    let word = Span::new(start, end);
+    let name = word.text(source);
+    let before = &source[..start];
+    let node = style.sheet.nodes.iter().rev().find(|node| {
+        node.name.touches(offset)
+            || node.kind == NodeKind::Declaration && node.value.touches(offset)
+    });
+    let key = match node {
+        Some(node) if node.kind == NodeKind::Declaration => {
+            let property = node.name.text(source);
+            if node.name.touches(offset) {
+                return (node.name, format!("property:{property}"));
+            }
+            let call = if source[end..].starts_with('(') { "()" } else { "" };
+            format!("value:{property}:{name}{call}")
+        }
+        _ if before.ends_with('@') => {
+            return (Span::new(start - 1, end), format!("at:{name}"));
+        }
+        _ if before.ends_with("::") => format!("element:{name}"),
+        _ if before.ends_with(':') => {
+            let call = if source[end..].starts_with('(') { "()" } else { "" };
+            format!("class:{name}{call}")
+        }
+        Some(node) if node.kind == NodeKind::Rule && !before.ends_with(['.', '#', '$', '%']) => {
+            format!("tag:{name}")
+        }
+        _ => String::from(":"),
+    };
+    (word, key)
 }
 
 /// Rules, at-rules and definitions; ordinary declarations would drown them.

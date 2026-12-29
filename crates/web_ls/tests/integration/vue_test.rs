@@ -273,7 +273,7 @@ fn complete_template_expressions() {
         ("<p>{{ cou/*|*/ }}</p>", "count"),
         ("<p>{{ count.toF/*|*/ }}</p>", "toFixed"),
         ("<p :id=\"/*|*/\" />", "count"),
-        ("<Child :ti/*|*/ />", "title"),
+        ("<Child :ti/*|*/ />", ":title"),
     ] {
         let source = in_template(
             "import { ref } from 'vue'\nimport Child from './Child.vue'\nconst count = ref(1)",

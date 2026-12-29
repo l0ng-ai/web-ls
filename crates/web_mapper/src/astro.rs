@@ -305,7 +305,9 @@ impl<'a> Writer<'a> {
         let name = tag.text(self.source);
         self.code.push("<");
         // Whatever JSX cannot have in a tag's name.
-        let is_name = name.split('.').all(is_jsx_name) || name.is_empty();
+        // `Table.` is a name that is being written.
+        let written = name.strip_suffix('.').unwrap_or(name);
+        let is_name = written.split('.').all(is_jsx_name) || name.is_empty();
         if is_name && !name.is_empty() {
             self.code.copy(self.source, tag, Feature::All);
         } else if !is_name {

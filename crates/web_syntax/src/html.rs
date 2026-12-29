@@ -158,7 +158,7 @@ fn is_plain_name(word: &str) -> bool {
 }
 
 /// Parses attributes from `pos` to the end of the tag. Returns the offset after `>` and whether the tag was `/>`.
-fn parse_attributes(source: &str, mut pos: usize) -> (Vec<Attribute>, usize, bool) {
+pub(crate) fn parse_attributes(source: &str, mut pos: usize) -> (Vec<Attribute>, usize, bool) {
     let bytes = source.as_bytes();
     let mut attributes = Vec::new();
     loop {
@@ -218,7 +218,7 @@ fn parse_attributes(source: &str, mut pos: usize) -> (Vec<Attribute>, usize, boo
 }
 
 /// The offset after the brace that closes the one at `pos`; strings and template literals are skipped.
-fn skip_braces(bytes: &[u8], mut pos: usize) -> usize {
+pub(crate) fn skip_braces(bytes: &[u8], mut pos: usize) -> usize {
     let mut depth = 0;
     while let Some(&b) = bytes.get(pos) {
         match b {
@@ -254,12 +254,12 @@ fn scan_while(bytes: &[u8], from: usize, accept: impl Fn(u8) -> bool) -> usize {
         .map_or(bytes.len(), |i| from + i)
 }
 
-fn find(source: &str, from: usize, needle: &str) -> Option<usize> {
+pub(crate) fn find(source: &str, from: usize, needle: &str) -> Option<usize> {
     let from = from.min(source.len());
     memmem::find(&source.as_bytes()[from..], needle.as_bytes()).map(|i| from + i)
 }
 
-fn find_closing_tag(source: &str, from: usize, tag: &str) -> usize {
+pub(crate) fn find_closing_tag(source: &str, from: usize, tag: &str) -> usize {
     let bytes = source.as_bytes();
     let mut pos = from;
     while let Some(close) = find(source, pos, "</") {

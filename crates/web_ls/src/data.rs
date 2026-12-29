@@ -1,136 +1,241 @@
-//! Names CSS itself defines.
+//! What CSS and HTML themselves define. The tables come from `tools/web-data.mjs`; what they lack is here.
+
+use std::sync::OnceLock;
+
+use rustc_hash::FxHashMap;
+
+/// A name and what it means.
+pub struct Item {
+    pub name: &'static str,
+    /// The page on MDN, below `/docs/Web/`.
+    page: &'static str,
+    description: &'static str,
+}
+
+impl Item {
+    pub fn documentation(&self) -> Option<String> {
+        document(self.description, "", self.page)
+    }
+}
+
+pub struct Property {
+    pub item: Item,
+    /// From 0 to 99.
+    pub relevance: u8,
+    /// Kinds of values, such as `color length`.
+    restrictions: &'static str,
+    syntax: &'static str,
+    pub values: Vec<Item>,
+}
+
+impl Property {
+    pub fn accepts(&self, kind: &str) -> bool {
+        self.restrictions.split(' ').any(|restriction| restriction == kind)
+    }
+
+    pub fn documentation(&self) -> Option<String> {
+        document(self.item.description, self.syntax, self.item.page)
+    }
+}
+
+pub struct Css {
+    pub properties: Vec<Property>,
+    by_name: FxHashMap<&'static str, u32>,
+    pub at_rules: Vec<Item>,
+    pub pseudo_classes: Vec<Item>,
+    pub pseudo_elements: Vec<Item>,
+}
+
+impl Css {
+    pub fn property(&self, name: &str) -> Option<&Property> {
+        self.by_name.get(name).map(|&i| &self.properties[i as usize])
+    }
+}
+
+pub struct Attribute {
+    pub item: Item,
+    /// Whether it means something without a value.
+    pub is_flag: bool,
+    values: &'static str,
+}
+
+pub struct Tag {
+    pub item: Item,
+    pub attributes: Vec<Attribute>,
+}
+
+pub struct Html {
+    pub tags: Vec<Tag>,
+    pub global: Vec<Attribute>,
+    sets: FxHashMap<&'static str, &'static str>,
+}
+
+fn document(description: &str, syntax: &str, page: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    if !description.is_empty() {
+        parts.push(description.to_string());
+    }
+    if !syntax.is_empty() {
+        parts.push(format!("Syntax: `{syntax}`"));
+    }
+    if !page.is_empty() {
+        parts.push(format!("[MDN Reference](https://developer.mozilla.org/docs/Web/{page})"));
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+/// Read when the first stylesheet asks for it: a project without one does not pay for it.
+pub fn css() -> &'static Css {
+    static CSS: OnceLock<Css> = OnceLock::new();
+    CSS.get_or_init(|| {
+        let mut css = Css {
+            properties: Vec::new(),
+            by_name: FxHashMap::default(),
+            at_rules: Vec::new(),
+            pseudo_classes: Vec::new(),
+            pseudo_elements: Vec::new(),
+        };
+        for line in include_str!("../data/css.tsv").lines() {
+            let mut fields = line.split('\t');
+            let mut next = || fields.next().unwrap_or_default();
+            let (kind, name) = (next(), next());
+            match kind {
+                "p" => {
+                    let relevance = next().parse().unwrap_or(50);
+                    let restrictions = next();
+                    let page = next();
+                    let syntax = next();
+                    css.by_name.insert(name, css.properties.len() as u32);
+                    css.properties.push(Property {
+                        item: Item { name, page, description: next() },
+                        relevance,
+                        restrictions,
+                        syntax,
+                        values: Vec::new(),
+                    });
+                }
+                "v" => {
+                    if let Some(property) = css.properties.last_mut() {
+                        property.values.push(Item { name, page: "", description: next() });
+                    }
+                }
+                _ => {
+                    let list = match kind {
+                        "@" => &mut css.at_rules,
+                        ":" => &mut css.pseudo_classes,
+                        _ => &mut css.pseudo_elements,
+                    };
+                    list.push(Item { name, page: next(), description: next() });
+                }
+            }
+        }
+        css
+    })
+}
+
+pub fn html() -> &'static Html {
+    static HTML: OnceLock<Html> = OnceLock::new();
+    HTML.get_or_init(|| {
+        let mut html = Html { tags: Vec::new(), global: Vec::new(), sets: FxHashMap::default() };
+        let mut is_global = false;
+        for line in include_str!("../data/html.tsv").lines() {
+            let mut fields = line.split('\t');
+            let mut next = || fields.next().unwrap_or_default();
+            let (kind, name) = (next(), next());
+            match kind {
+                "t" => {
+                    next();
+                    let item = Item { name, page: next(), description: next() };
+                    html.tags.push(Tag { item, attributes: Vec::new() });
+                }
+                "g" => is_global = true,
+                "a" => {
+                    let values = next();
+                    let attribute = Attribute {
+                        item: Item { name, page: "", description: next() },
+                        is_flag: values.is_empty() || FLAGS.contains(&name),
+                        values: values.trim_start_matches('='),
+                    };
+                    match html.tags.last_mut() {
+                        Some(tag) if !is_global => tag.attributes.push(attribute),
+                        _ => html.global.push(attribute),
+                    }
+                }
+                _ => {
+                    html.sets.insert(name, next());
+                }
+            }
+        }
+        html
+    })
+}
+
+/// Of the attributes for all elements, those the table does not mark.
+const FLAGS: [&str; 5] = ["autofocus", "hidden", "inert", "itemscope", "popover"];
+
+/// Values the tables lack; an element narrows the attribute.
+const VALUES: &[(&str, &str, &str)] = &[
+    ("script", "type", "module importmap text/javascript speculationrules"),
+    (
+        "link",
+        "rel",
+        "stylesheet icon preload preconnect modulepreload manifest canonical alternate dns-prefetch prefetch",
+    ),
+    ("link", "as", "font image script style fetch document audio video track worker"),
+    ("a", "rel", "noopener noreferrer nofollow external"),
+    ("meta", "charset", "utf-8"),
+    ("", "lang", "en zh-CN zh-TW ja ko de fr es pt ru"),
+    ("", "dir", "ltr rtl auto"),
+    ("", "draggable", "true false"),
+    ("", "contenteditable", "true false plaintext-only"),
+    ("", "spellcheck", "true false"),
+    ("", "translate", "yes no"),
+    ("", "hidden", "until-found"),
+    ("", "popover", "auto manual hint"),
+    ("", "popovertargetaction", "toggle show hide"),
+    ("", "autocapitalize", "none sentences words characters"),
+    ("", "inputmode", "none text decimal numeric tel search email url"),
+    ("", "enterkeyhint", "enter done go next previous search send"),
+    (
+        "",
+        "role",
+        "alert alertdialog banner button checkbox combobox complementary contentinfo dialog grid group heading img \
+         link list listbox listitem main menu menuitem navigation none option presentation progressbar radio region \
+         row search slider status switch tab tablist tabpanel textbox toolbar tooltip tree treeitem",
+    ),
+];
+
+impl Html {
+    pub fn tag(&self, name: &str) -> Option<&Tag> {
+        self.tags.iter().find(|tag| tag.item.name == name)
+    }
+
+    /// The attributes only the element has, and those every element has.
+    pub fn attributes(&self, tag: &str) -> impl Iterator<Item = &Attribute> {
+        self.tag(tag).into_iter().flat_map(|tag| &tag.attributes).chain(&self.global)
+    }
+
+    pub fn attribute(&self, tag: &str, name: &str) -> Option<&Attribute> {
+        self.attributes(tag).find(|attribute| attribute.item.name == name)
+    }
+
+    pub fn values(&self, tag: &str, name: &str) -> impl Iterator<Item = &'static str> {
+        let listed = VALUES
+            .iter()
+            .find(|(element, attribute, _)| {
+                *attribute == name && (element.is_empty() || *element == tag)
+            })
+            .map(|(_, _, values)| *values);
+        let set = || self.sets.get(self.attribute(tag, name)?.values).copied();
+        listed.or_else(set).unwrap_or_default().split(' ').filter(|value| !value.is_empty())
+    }
+}
 
 pub const GLOBAL_VALUES: &[&str] = &["inherit", "initial", "unset", "revert", "revert-layer"];
 
-pub const AT_RULES: &[&str] = &[
-    "@charset",
-    "@container",
-    "@counter-style",
-    "@font-face",
-    "@font-feature-values",
-    "@import",
-    "@keyframes",
-    "@layer",
-    "@media",
-    "@namespace",
-    "@page",
-    "@property",
-    "@scope",
-    "@starting-style",
-    "@supports",
-    "@view-transition",
-];
+pub const COLOR_KEYWORDS: [&str; 2] = ["currentColor", "transparent"];
 
-pub const PSEUDO_CLASSES: &[&str] = &[
-    "active",
-    "any-link",
-    "autofill",
-    "checked",
-    "default",
-    "defined",
-    "dir()",
-    "disabled",
-    "empty",
-    "enabled",
-    "first-child",
-    "first-of-type",
-    "focus",
-    "focus-visible",
-    "focus-within",
-    "fullscreen",
-    "has()",
-    "host",
-    "host()",
-    "hover",
-    "in-range",
-    "indeterminate",
-    "invalid",
-    "is()",
-    "lang()",
-    "last-child",
-    "last-of-type",
-    "link",
-    "modal",
-    "not()",
-    "nth-child()",
-    "nth-last-child()",
-    "nth-last-of-type()",
-    "nth-of-type()",
-    "only-child",
-    "only-of-type",
-    "open",
-    "optional",
-    "out-of-range",
-    "placeholder-shown",
-    "popover-open",
-    "read-only",
-    "read-write",
-    "required",
-    "root",
-    "scope",
-    "target",
-    "user-invalid",
-    "user-valid",
-    "valid",
-    "visited",
-    "where()",
-];
-
-pub const PSEUDO_ELEMENTS: &[&str] = &[
-    "after",
-    "backdrop",
-    "before",
-    "cue",
-    "details-content",
-    "file-selector-button",
-    "first-letter",
-    "first-line",
-    "highlight()",
-    "marker",
-    "part()",
-    "placeholder",
-    "selection",
-    "slotted()",
-    "view-transition",
-];
-
-pub const COLORS: &[&str] = &[
-    "currentColor",
-    "transparent",
-    "black",
-    "white",
-    "gray",
-    "silver",
-    "red",
-    "maroon",
-    "orange",
-    "yellow",
-    "olive",
-    "lime",
-    "green",
-    "teal",
-    "aqua",
-    "cyan",
-    "blue",
-    "navy",
-    "purple",
-    "fuchsia",
-    "magenta",
-    "pink",
-    "brown",
-    "gold",
-    "indigo",
-    "violet",
-    "crimson",
-    "coral",
-    "tomato",
-    "salmon",
-    "khaki",
-    "beige",
-    "ivory",
-    "lavender",
-    "turquoise",
-    "rebeccapurple",
+pub const COLOR_FUNCTIONS: [&str; 10] = [
     "rgb()",
     "hsl()",
     "hwb()",
@@ -143,349 +248,190 @@ pub const COLORS: &[&str] = &[
     "light-dark()",
 ];
 
-/// Properties with their keywords; `<color>` stands for `COLORS`.
-pub const PROPERTIES: &[(&str, &str)] = &[
-    ("accent-color", "auto <color>"),
+/// Values for each kind a property accepts (`Property::accepts`).
+pub const KINDS: &[(&str, &str)] = &[
+    ("length", "calc() clamp() max() min() env()"),
+    ("percentage", "calc()"),
+    ("number", "calc()"),
+    ("time", "calc()"),
+    ("angle", "calc()"),
     (
-        "align-content",
-        "normal start center end flex-start flex-end baseline space-between space-around space-evenly stretch",
+        "image",
+        "url() linear-gradient() radial-gradient() conic-gradient() repeating-linear-gradient() \
+         repeating-radial-gradient() image-set()",
     ),
+    ("url", "url()"),
     (
-        "align-items",
-        "normal stretch center start end flex-start flex-end self-start self-end baseline anchor-center",
+        "timing-function",
+        "ease ease-in ease-out ease-in-out linear step-start step-end cubic-bezier() steps() linear()",
     ),
+    ("line-style", "solid dashed dotted double none hidden groove ridge inset outset"),
+    ("line-width", "thin medium thick"),
+    ("position", "center top right bottom left"),
+    ("repeat", "no-repeat repeat repeat-x repeat-y round space"),
+    ("box", "border-box padding-box content-box"),
+    ("geometry-box", "border-box padding-box content-box margin-box fill-box stroke-box view-box"),
+    ("shape", "circle() ellipse() inset() polygon() path()"),
     (
-        "align-self",
-        "auto normal stretch center start end flex-start flex-end self-start self-end baseline anchor-center",
+        "font",
+        "sans-serif serif monospace system-ui ui-sans-serif ui-serif ui-monospace ui-rounded cursive fantasy \
+         -apple-system Arial Helvetica Georgia Verdana",
     ),
-    ("all", ""),
-    ("anchor-name", "none"),
-    (
-        "animation",
-        "none linear ease ease-in ease-out ease-in-out infinite alternate reverse forwards backwards both paused running",
-    ),
-    ("animation-composition", "replace add accumulate"),
-    ("animation-delay", ""),
-    ("animation-direction", "normal reverse alternate alternate-reverse"),
-    ("animation-duration", "auto"),
-    ("animation-fill-mode", "none forwards backwards both"),
-    ("animation-iteration-count", "infinite"),
-    ("animation-name", "none"),
-    ("animation-play-state", "running paused"),
-    ("animation-timeline", "auto none scroll() view()"),
-    (
-        "animation-timing-function",
-        "linear ease ease-in ease-out ease-in-out step-start step-end cubic-bezier() steps() linear()",
-    ),
-    ("appearance", "none auto button textfield"),
-    ("aspect-ratio", "auto"),
+];
+
+/// Values of properties whose table has none for their parts.
+pub const EXTRA_VALUES: &[(&str, &str)] = &[
+    ("grid-template-columns", "repeat() minmax() auto min-content max-content fit-content() 1fr"),
+    ("grid-template-rows", "repeat() minmax() auto min-content max-content fit-content() 1fr"),
+    ("grid-auto-columns", "minmax() auto min-content max-content"),
+    ("grid-auto-rows", "minmax() auto min-content max-content"),
+    ("filter", "blur() brightness() contrast() drop-shadow() grayscale() opacity() saturate()"),
     (
         "backdrop-filter",
-        "none blur() brightness() contrast() drop-shadow() grayscale() hue-rotate() invert() opacity() saturate() sepia()",
+        "blur() brightness() contrast() drop-shadow() grayscale() opacity() saturate()",
     ),
-    ("backface-visibility", "visible hidden"),
+    ("content", "\"\" attr() counter() none normal"),
+    ("transition", "all"),
+];
+
+const LENGTHS: &str = "px rem em vh vw dvh svh lvh vmin vmax ch ex lh cqw cqi cqh cm mm in pt";
+
+/// Units for a number, the likely ones first.
+pub fn units(property: Option<&Property>) -> Vec<&'static str> {
+    const UNITS: &[(&str, &str)] =
+        &[("length", LENGTHS), ("percentage", "%"), ("time", "ms s"), ("angle", "deg turn rad")];
+    let mut units: Vec<&str> = UNITS
+        .iter()
+        .filter(|(kind, _)| property.is_some_and(|property| property.accepts(kind)))
+        .flat_map(|(_, units)| units.split(' '))
+        .collect();
+    if property.is_some_and(|property| property.item.name.starts_with("grid")) {
+        units.insert(0, "fr");
+    }
+    if units.is_empty() && property.is_none_or(|property| !property.accepts("number")) {
+        units = "px rem em % vh vw s ms deg fr".split(' ').collect();
+    }
+    units
+}
+
+/// What `@media` and `@container` ask for, with the values of those that have a fixed set.
+pub const MEDIA_FEATURES: &[(&str, &str)] = &[
+    ("min-width", ""),
+    ("max-width", ""),
+    ("width", ""),
+    ("min-height", ""),
+    ("max-height", ""),
+    ("height", ""),
+    ("prefers-color-scheme", "dark light"),
+    ("prefers-reduced-motion", "reduce no-preference"),
+    ("prefers-contrast", "more less custom no-preference"),
+    ("prefers-reduced-transparency", "reduce no-preference"),
+    ("orientation", "portrait landscape"),
+    ("hover", "hover none"),
+    ("any-hover", "hover none"),
+    ("pointer", "fine coarse none"),
+    ("any-pointer", "fine coarse none"),
+    ("aspect-ratio", ""),
+    ("min-aspect-ratio", ""),
+    ("max-aspect-ratio", ""),
+    ("min-resolution", ""),
+    ("max-resolution", ""),
+    ("resolution", ""),
+    ("display-mode", "standalone fullscreen minimal-ui browser"),
+    ("color-gamut", "srgb p3 rec2020"),
+    ("dynamic-range", "standard high"),
+    ("forced-colors", "active none"),
+    ("inverted-colors", "inverted none"),
+    ("scripting", "enabled initial-only none"),
+    ("update", "fast slow none"),
+    ("overflow-block", "scroll paged none"),
+    ("overflow-inline", "scroll none"),
+];
+
+pub const MEDIA_TYPES: [&str; 7] = ["screen", "print", "all", "and", "not", "only", "or"];
+
+pub const SCSS_AT_RULES: [&str; 14] = [
+    "use", "forward", "mixin", "include", "function", "return", "extend", "if", "else", "each",
+    "for", "while", "debug", "error",
+];
+
+/// The modules of Sass.
+pub const SASS_MODULES: &[(&str, &str)] = &[
     (
-        "background",
-        "none <color> url() linear-gradient() radial-gradient() conic-gradient() no-repeat center cover contain fixed",
-    ),
-    ("background-attachment", "scroll fixed local"),
-    (
-        "background-blend-mode",
-        "normal multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity",
-    ),
-    ("background-clip", "border-box padding-box content-box text"),
-    ("background-color", "<color>"),
-    (
-        "background-image",
-        "none url() linear-gradient() radial-gradient() conic-gradient() repeating-linear-gradient() repeating-radial-gradient() image-set()",
-    ),
-    ("background-origin", "border-box padding-box content-box"),
-    ("background-position", "top right bottom left center"),
-    ("background-repeat", "repeat repeat-x repeat-y no-repeat space round"),
-    ("background-size", "auto cover contain"),
-    ("block-size", "auto min-content max-content fit-content"),
-    ("border", "none solid dashed dotted double <color>"),
-    ("border-block", "none solid dashed dotted double <color>"),
-    ("border-bottom", "none solid dashed dotted double <color>"),
-    ("border-bottom-color", "<color>"),
-    ("border-bottom-left-radius", ""),
-    ("border-bottom-right-radius", ""),
-    ("border-bottom-style", "none hidden dotted dashed solid double groove ridge inset outset"),
-    ("border-bottom-width", "thin medium thick"),
-    ("border-collapse", "collapse separate"),
-    ("border-color", "<color>"),
-    ("border-image", "none url() stretch repeat round space"),
-    ("border-inline", "none solid dashed dotted double <color>"),
-    ("border-left", "none solid dashed dotted double <color>"),
-    ("border-left-color", "<color>"),
-    ("border-left-style", "none hidden dotted dashed solid double groove ridge inset outset"),
-    ("border-left-width", "thin medium thick"),
-    ("border-radius", ""),
-    ("border-right", "none solid dashed dotted double <color>"),
-    ("border-right-color", "<color>"),
-    ("border-right-style", "none hidden dotted dashed solid double groove ridge inset outset"),
-    ("border-right-width", "thin medium thick"),
-    ("border-spacing", ""),
-    ("border-style", "none hidden dotted dashed solid double groove ridge inset outset"),
-    ("border-top", "none solid dashed dotted double <color>"),
-    ("border-top-color", "<color>"),
-    ("border-top-left-radius", ""),
-    ("border-top-right-radius", ""),
-    ("border-top-style", "none hidden dotted dashed solid double groove ridge inset outset"),
-    ("border-top-width", "thin medium thick"),
-    ("border-width", "thin medium thick"),
-    ("bottom", "auto"),
-    ("box-decoration-break", "slice clone"),
-    ("box-shadow", "none inset <color>"),
-    ("box-sizing", "border-box content-box"),
-    ("break-after", "auto avoid always page column"),
-    ("break-before", "auto avoid always page column"),
-    ("break-inside", "auto avoid avoid-page avoid-column"),
-    ("caption-side", "top bottom"),
-    ("caret-color", "auto <color>"),
-    ("clear", "none left right both inline-start inline-end"),
-    ("clip-path", "none circle() ellipse() inset() path() polygon() url()"),
-    ("color", "<color>"),
-    ("color-scheme", "normal light dark only"),
-    ("column-count", "auto"),
-    ("column-gap", "normal"),
-    ("column-rule", "none solid dashed dotted <color>"),
-    ("column-span", "none all"),
-    ("column-width", "auto"),
-    ("columns", "auto"),
-    ("contain", "none strict content size inline-size layout style paint"),
-    ("container", "none"),
-    ("container-name", "none"),
-    ("container-type", "normal size inline-size"),
-    ("content", "none normal open-quote close-quote attr() counter() url()"),
-    ("content-visibility", "visible hidden auto"),
-    ("counter-increment", "none"),
-    ("counter-reset", "none"),
-    (
-        "cursor",
-        "auto default none pointer context-menu help progress wait cell crosshair text vertical-text alias copy move no-drop not-allowed grab grabbing all-scroll col-resize row-resize ew-resize ns-resize nesw-resize nwse-resize zoom-in zoom-out",
-    ),
-    ("direction", "ltr rtl"),
-    (
-        "display",
-        "none block inline inline-block flex inline-flex grid inline-grid flow-root contents table table-row table-cell list-item",
-    ),
-    ("empty-cells", "show hide"),
-    ("field-sizing", "fixed content"),
-    ("fill", "none <color>"),
-    ("fill-opacity", ""),
-    (
-        "filter",
-        "none blur() brightness() contrast() drop-shadow() grayscale() hue-rotate() invert() opacity() saturate() sepia() url()",
-    ),
-    ("flex", "none auto"),
-    ("flex-basis", "auto content min-content max-content fit-content"),
-    ("flex-direction", "row row-reverse column column-reverse"),
-    ("flex-flow", "row row-reverse column column-reverse nowrap wrap wrap-reverse"),
-    ("flex-grow", ""),
-    ("flex-shrink", ""),
-    ("flex-wrap", "nowrap wrap wrap-reverse"),
-    ("float", "none left right inline-start inline-end"),
-    ("font", "caption icon menu message-box small-caption status-bar"),
-    ("font-display", "auto block swap fallback optional"),
-    (
-        "font-family",
-        "serif sans-serif monospace cursive fantasy system-ui ui-serif ui-sans-serif ui-monospace ui-rounded",
-    ),
-    ("font-feature-settings", "normal"),
-    ("font-kerning", "auto normal none"),
-    ("font-optical-sizing", "auto none"),
-    ("font-size", "xx-small x-small small medium large x-large xx-large smaller larger clamp()"),
-    ("font-stretch", "normal condensed expanded"),
-    ("font-style", "normal italic oblique"),
-    ("font-synthesis", "none weight style small-caps"),
-    ("font-variant", "normal none small-caps"),
-    (
-        "font-variant-numeric",
-        "normal ordinal slashed-zero lining-nums oldstyle-nums proportional-nums tabular-nums",
-    ),
-    ("font-variation-settings", "normal"),
-    ("font-weight", "normal bold bolder lighter 100 200 300 400 500 600 700 800 900"),
-    ("forced-color-adjust", "auto none"),
-    ("gap", "normal"),
-    ("grid", "none"),
-    ("grid-area", "auto"),
-    ("grid-auto-columns", "auto min-content max-content minmax()"),
-    ("grid-auto-flow", "row column dense"),
-    ("grid-auto-rows", "auto min-content max-content minmax()"),
-    ("grid-column", "auto span"),
-    ("grid-column-end", "auto span"),
-    ("grid-column-start", "auto span"),
-    ("grid-row", "auto span"),
-    ("grid-row-end", "auto span"),
-    ("grid-row-start", "auto span"),
-    ("grid-template", "none"),
-    ("grid-template-areas", "none"),
-    (
-        "grid-template-columns",
-        "none auto subgrid min-content max-content minmax() repeat() fit-content()",
+        "math",
+        "abs ceil clamp cos compatible div e floor hypot is-unitless log max min percentage pi pow random round sin \
+         sqrt tan unit",
     ),
     (
-        "grid-template-rows",
-        "none auto subgrid min-content max-content minmax() repeat() fit-content()",
+        "color",
+        "adjust alpha blue change channel complement grayscale green hue invert is-in-gamut lightness mix red \
+         saturation scale space to-gamut to-space",
     ),
-    ("height", "auto min-content max-content fit-content stretch calc() min() max() clamp()"),
-    ("hyphens", "none manual auto"),
-    ("image-rendering", "auto crisp-edges pixelated"),
-    ("inline-size", "auto min-content max-content fit-content"),
-    ("inset", "auto"),
-    ("inset-block", "auto"),
-    ("inset-inline", "auto"),
-    ("isolation", "auto isolate"),
+    ("list", "append index is-bracketed join length nth separator set-nth slash zip"),
+    ("map", "deep-merge deep-remove get has-key keys merge remove set values"),
     (
-        "justify-content",
-        "normal start center end flex-start flex-end left right space-between space-around space-evenly stretch",
+        "string",
+        "index insert length quote slice split to-lower-case to-upper-case unique-id unquote",
     ),
-    ("justify-items", "normal stretch center start end flex-start flex-end left right baseline"),
+    ("selector", "append extend is-superselector nest parse replace simple-selectors unify"),
     (
-        "justify-self",
-        "auto normal stretch center start end flex-start flex-end left right baseline",
+        "meta",
+        "apply call content-exists feature-exists function-exists get-function get-mixin global-variable-exists \
+         inspect keywords load-css mixin-exists module-functions module-variables type-of variable-exists",
     ),
-    ("left", "auto"),
-    ("letter-spacing", "normal"),
-    ("line-break", "auto loose normal strict anywhere"),
-    ("line-height", "normal"),
-    ("list-style", "none disc circle square decimal inside outside"),
-    ("list-style-position", "inside outside"),
-    (
-        "list-style-type",
-        "none disc circle square decimal lower-alpha upper-alpha lower-roman upper-roman",
-    ),
-    ("margin", "auto"),
-    ("margin-block", "auto"),
-    ("margin-block-end", "auto"),
-    ("margin-block-start", "auto"),
-    ("margin-bottom", "auto"),
-    ("margin-inline", "auto"),
-    ("margin-inline-end", "auto"),
-    ("margin-inline-start", "auto"),
-    ("margin-left", "auto"),
-    ("margin-right", "auto"),
-    ("margin-top", "auto"),
-    ("mask", "none url() linear-gradient()"),
-    ("mask-image", "none url() linear-gradient()"),
-    ("mask-position", "top right bottom left center"),
-    ("mask-repeat", "repeat no-repeat space round"),
-    ("mask-size", "auto cover contain"),
-    ("max-block-size", "none min-content max-content fit-content"),
-    ("max-height", "none min-content max-content fit-content"),
-    ("max-inline-size", "none min-content max-content fit-content"),
-    ("max-width", "none min-content max-content fit-content"),
-    ("min-block-size", "auto min-content max-content fit-content"),
-    ("min-height", "auto min-content max-content fit-content"),
-    ("min-inline-size", "auto min-content max-content fit-content"),
-    ("min-width", "auto min-content max-content fit-content"),
-    (
-        "mix-blend-mode",
-        "normal multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity plus-lighter",
-    ),
-    ("object-fit", "fill contain cover none scale-down"),
-    ("object-position", "top right bottom left center"),
-    ("opacity", ""),
-    ("order", ""),
-    ("orphans", ""),
-    ("outline", "none solid dashed dotted <color>"),
-    ("outline-color", "auto <color>"),
-    ("outline-offset", ""),
-    ("outline-style", "none auto dotted dashed solid double"),
-    ("outline-width", "thin medium thick"),
-    ("overflow", "visible hidden clip scroll auto"),
-    ("overflow-anchor", "auto none"),
-    ("overflow-wrap", "normal break-word anywhere"),
-    ("overflow-x", "visible hidden clip scroll auto"),
-    ("overflow-y", "visible hidden clip scroll auto"),
-    ("overscroll-behavior", "auto contain none"),
-    ("padding", ""),
-    ("padding-block", ""),
-    ("padding-block-end", ""),
-    ("padding-block-start", ""),
-    ("padding-bottom", ""),
-    ("padding-inline", ""),
-    ("padding-inline-end", ""),
-    ("padding-inline-start", ""),
-    ("padding-left", ""),
-    ("padding-right", ""),
-    ("padding-top", ""),
-    ("perspective", "none"),
-    ("perspective-origin", "top right bottom left center"),
-    ("place-content", "center start end space-between stretch"),
-    ("place-items", "center start end stretch"),
-    ("place-self", "auto center start end stretch"),
-    ("pointer-events", "auto none all"),
-    ("position", "static relative absolute fixed sticky"),
-    ("position-anchor", "auto"),
-    ("position-area", "none top right bottom left center"),
-    ("print-color-adjust", "economy exact"),
-    ("quotes", "none auto"),
-    ("resize", "none both horizontal vertical block inline"),
-    ("right", "auto"),
-    ("rotate", "none"),
-    ("row-gap", "normal"),
-    ("scale", "none"),
-    ("scroll-behavior", "auto smooth"),
-    ("scroll-margin", ""),
-    ("scroll-margin-top", ""),
-    ("scroll-padding", "auto"),
-    ("scroll-snap-align", "none start end center"),
-    ("scroll-snap-stop", "normal always"),
-    ("scroll-snap-type", "none x y block inline both mandatory proximity"),
-    ("scrollbar-color", "auto <color>"),
-    ("scrollbar-gutter", "auto stable both-edges"),
-    ("scrollbar-width", "auto thin none"),
-    ("shape-outside", "none circle() ellipse() inset() polygon()"),
-    ("stroke", "none <color>"),
-    ("stroke-width", ""),
-    ("tab-size", ""),
-    ("table-layout", "auto fixed"),
-    ("text-align", "start end left right center justify match-parent"),
-    ("text-align-last", "auto start end left right center justify"),
-    ("text-decoration", "none underline overline line-through wavy dotted dashed <color>"),
-    ("text-decoration-color", "<color>"),
-    ("text-decoration-line", "none underline overline line-through"),
-    ("text-decoration-style", "solid double dotted dashed wavy"),
-    ("text-decoration-thickness", "auto from-font"),
-    ("text-indent", ""),
-    ("text-overflow", "clip ellipsis"),
-    ("text-rendering", "auto optimizeSpeed optimizeLegibility geometricPrecision"),
-    ("text-shadow", "none <color>"),
-    ("text-transform", "none capitalize uppercase lowercase"),
-    ("text-underline-offset", "auto"),
-    ("text-wrap", "wrap nowrap balance pretty stable"),
-    ("top", "auto"),
-    ("touch-action", "auto none pan-x pan-y pinch-zoom manipulation"),
-    (
-        "transform",
-        "none translate() translateX() translateY() translate3d() scale() rotate() skew() matrix() perspective()",
-    ),
-    ("transform-origin", "top right bottom left center"),
-    ("transform-style", "flat preserve-3d"),
-    ("transition", "none all ease linear ease-in ease-out ease-in-out allow-discrete"),
-    ("transition-behavior", "normal allow-discrete"),
-    ("transition-delay", ""),
-    ("transition-duration", ""),
-    ("transition-property", "none all"),
-    (
-        "transition-timing-function",
-        "linear ease ease-in ease-out ease-in-out step-start step-end cubic-bezier() steps() linear()",
-    ),
-    ("translate", "none"),
-    ("unicode-bidi", "normal embed isolate bidi-override plaintext"),
-    ("user-select", "none auto text all contain"),
-    ("vertical-align", "baseline sub super top text-top middle bottom text-bottom"),
-    ("view-transition-name", "none"),
-    ("visibility", "visible hidden collapse"),
-    ("white-space", "normal nowrap pre pre-wrap pre-line break-spaces"),
-    ("widows", ""),
-    ("width", "auto min-content max-content fit-content stretch calc() min() max() clamp()"),
-    ("will-change", "auto transform opacity scroll-position contents"),
-    ("word-break", "normal break-all keep-all auto-phrase"),
-    ("word-spacing", "normal"),
-    ("writing-mode", "horizontal-tb vertical-rl vertical-lr"),
-    ("z-index", "auto"),
-    ("zoom", "normal"),
+];
+
+/// Functions of Less that are used for colors and numbers.
+pub const LESS_FUNCTIONS: &str = "lighten() darken() saturate() desaturate() fade() fadein() fadeout() spin() mix() \
+                                  tint() shade() contrast() percentage() ceil() floor() round() e() unit() if() range()";
+
+/// Character references: their names and the characters.
+pub const ENTITIES: &[(&str, &str)] = &[
+    ("nbsp", "\u{a0}"),
+    ("lt", "<"),
+    ("gt", ">"),
+    ("amp", "&"),
+    ("quot", "\""),
+    ("apos", "'"),
+    ("copy", "©"),
+    ("reg", "®"),
+    ("trade", "™"),
+    ("hellip", "…"),
+    ("mdash", "—"),
+    ("ndash", "–"),
+    ("laquo", "«"),
+    ("raquo", "»"),
+    ("lsquo", "‘"),
+    ("rsquo", "’"),
+    ("ldquo", "“"),
+    ("rdquo", "”"),
+    ("bull", "•"),
+    ("middot", "·"),
+    ("times", "×"),
+    ("divide", "÷"),
+    ("plusmn", "±"),
+    ("minus", "−"),
+    ("deg", "°"),
+    ("larr", "←"),
+    ("rarr", "→"),
+    ("uarr", "↑"),
+    ("darr", "↓"),
+    ("check", "✓"),
+    ("euro", "€"),
+    ("pound", "£"),
+    ("yen", "¥"),
+    ("sect", "§"),
+    ("para", "¶"),
+    ("ensp", "\u{2002}"),
+    ("emsp", "\u{2003}"),
+    ("thinsp", "\u{2009}"),
+    ("shy", "\u{ad}"),
+    ("zwj", "\u{200d}"),
+    ("zwnj", "\u{200c}"),
+    ("infin", "∞"),
+    ("ne", "≠"),
+    ("le", "≤"),
+    ("ge", "≥"),
+    ("sum", "∑"),
+    ("hearts", "♥"),
 ];
