@@ -13,6 +13,7 @@ use tsrs_core::{P, ScriptKind, tspath};
 use tsrs_scanner::get_token_pos_of_node;
 use tsrs_spanmap::{Feature, Kind};
 
+use crate::angular_types::{self, lookup};
 use crate::code::{Code, Edit, Piece, Span};
 use crate::expression::{Stop, camelize, capitalize, closers, is_identifier, quoted, scan_to};
 use crate::scope::free_names;
@@ -165,6 +166,7 @@ fn translate(
     let mut writer =
         Writer { source, code: Code::default(), expressions: Vec::new(), guards: Vec::new() };
     writer.code.push(HELPERS);
+    writer.code.push(angular_types::HELPERS);
     for (name, pipe) in PIPES {
         let _ =
             writeln!(writer.code.text, "declare const __VLS_pipe_{name}: __VLS_Pipe<\"{pipe}\">;");
@@ -558,7 +560,10 @@ impl Writer<'_> {
                 self.code.push("__VLS_pipe_");
                 self.code.copy(self.source, name, Feature::Hover);
             } else {
-                self.code.push("({} as any)");
+                self.code.push(&format!(
+                    "({{}} as __VLS_Transform<{}>)",
+                    lookup("Pipe", if is_identifier(text) { text } else { "" })
+                ));
             }
             self.code.push("(");
         }
@@ -997,6 +1002,11 @@ impl Writer<'_> {
                 });
             }
         }
+        if tag.contains('-') {
+            self.code.push(&format!("({{}} as {}).", lookup("Component", tag)));
+            self.code.mapped("tag", element.tag, Kind::ATOM, LINK);
+            self.code.push(";\n");
+        }
         for &(name, value) in &element.attributes {
             if let Some(value) = value {
                 self.attribute(element, name, value);
@@ -1009,6 +1019,40 @@ impl Writer<'_> {
         }
         self.code.push("}\n");
         self.guards.truncate(depth);
+    }
+
+    /// Refers to the member of a component or directive that an attribute in brackets names.
+    fn member(&mut self, interface: &str, attribute: Span, brackets: u32) {
+        let name = Span { start: attribute.start + brackets, end: attribute.end - brackets };
+        if name.start < name.end && is_identifier(name.text(self.source)) {
+            self.code.push(&format!("({{}} as __VLS_Members<{interface}>)."));
+            self.code.copy(self.source, name, LINK);
+            self.code.push(";\n");
+        }
+    }
+
+    /// `[name]="value"`, `[(name)]="value"`
+    fn input(&mut self, element: &Element, name: Span, value: Span) {
+        let text = name.text(self.source);
+        let (inner, brackets, check) = if let Some(inner) =
+            text.strip_prefix("[(").and_then(|text| text.strip_suffix(")]"))
+        {
+            (inner, 2, "__VLS_TwoWay")
+        } else if let Some(inner) = text.strip_prefix('[').and_then(|text| text.strip_suffix(']')) {
+            (inner, 1, "__VLS_Input")
+        } else {
+            ("", 0, "")
+        };
+        if !is_identifier(inner) || value.text(self.source).trim().is_empty() {
+            self.statement(value);
+            return;
+        }
+        let tag = element.tag.text(self.source);
+        let interface =
+            if tag.contains('-') { lookup("Component", tag) } else { lookup("Directive", inner) };
+        self.member(&interface, name, brackets);
+        self.code.push(&format!("__VLS_accept<{check}<{interface}, {}>>", quoted(inner)));
+        self.statement(value);
     }
 
     fn attribute(&mut self, element: &Element, name: Span, value: Span) {
@@ -1026,7 +1070,9 @@ impl Writer<'_> {
             let event = event.split('.').next().unwrap_or_default();
             let event = event.split(':').next_back().unwrap_or_default();
             let kind = if element.tag.text(source).contains('-') {
-                "any".to_string()
+                let component = lookup("Component", element.tag.text(source));
+                self.member(&component, name, 1);
+                format!("__VLS_Output<{component}, {}>", quoted(event))
             } else {
                 format!("__VLS_Event<{}>", quoted(event))
             };
@@ -1041,7 +1087,7 @@ impl Writer<'_> {
         } else if text.starts_with('[') || text.starts_with("bind-") {
             // An animation can be named without a state.
             if !value.text(source).trim().is_empty() || !text.starts_with("[@") {
-                self.statement(value);
+                self.input(element, name, value);
             }
         } else {
             // `title="{{ name }}"`
@@ -1057,6 +1103,9 @@ impl Writer<'_> {
         }
     }
 }
+
+/// What the names of elements, inputs and outputs are good for. They complete as HTML.
+const LINK: Feature = Feature::All.difference(Feature::Completion);
 
 /// Words that are names in a template but not in TypeScript.
 const KEYWORDS: [&str; 27] = [

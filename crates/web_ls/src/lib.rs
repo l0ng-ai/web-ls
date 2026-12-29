@@ -14,6 +14,7 @@ mod markup;
 mod rename;
 mod routes;
 mod tailwind;
+mod template;
 
 use std::sync::{Arc, OnceLock};
 
@@ -358,24 +359,15 @@ impl Extension for WebExtension {
         if let Some(index) = self.index.get() {
             lint::diagnostics(ctx, ls, index, uri, diagnostics);
         }
-        // Templates have no other way to write what `noPropertyAccessFromIndexSignature` asks for.
-        let is_code = |diagnostic: &lsproto::Diagnostic, code: i32| {
-            diagnostic.code.as_ref().and_then(|code| code.integer) == Some(code)
-        };
-        if diagnostics.iter().any(|diagnostic| is_code(diagnostic, 4111)) {
-            let is_template = matches!(uri.0.rsplit_once('.'), Some((_, "html")));
-            let text = ls.get_program_and_file(uri).1.original_text();
-            let document = path_of(uri)
-                .zip(self.workspace())
-                .and_then(|(path, workspace)| workspace.document_with_text(&path, text.into()));
-            diagnostics.retain(|diagnostic| {
-                !is_code(diagnostic, 4111)
-                    || !(is_template
-                        || document.as_ref().is_some_and(|document| {
-                            rename::in_inline_template(document, diagnostic.range)
-                        }))
-            });
-        }
+        template::filter(
+            ls,
+            uri,
+            |text| {
+                let path = path_of(uri)?;
+                self.workspace()?.document_with_text(&path, text.into())
+            },
+            diagnostics,
+        );
         // Astro has JSX whatever the project's `jsx` option is.
         if matches!(uri.0.rsplit_once('.'), Some((_, "astro"))) {
             diagnostics.retain(|diagnostic| {

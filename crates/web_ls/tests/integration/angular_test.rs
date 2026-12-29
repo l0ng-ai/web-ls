@@ -235,3 +235,123 @@ fn short_file_names() {
     ]));
     assert!(found.is_empty(), "{found:?}");
 }
+
+const DECLARATIONS: &str = "
+export interface InputSignalWithTransform<T, W> { (): T; __brand: W }
+export interface InputSignal<T> extends InputSignalWithTransform<T, T> {}
+export interface Signal<T> { (): T }
+export interface ModelSignal<T> extends InputSignal<T> { set(value: T): void; subscribe(next: (value: T) => void): void }
+export declare class EventEmitter<T> { emit(value?: T): void }
+export declare const input: { <T>(value: T, options?: { alias?: string }): InputSignal<T>; required<T>(options?: { alias?: string }): InputSignal<T> }
+export declare function model<T>(value: T): ModelSignal<T>
+export declare function Component(options: any): (target: any) => any
+export declare function Directive(options: any): (target: any) => any
+export declare function Pipe(options: any): (target: any) => any
+export declare function Input(options?: any): (target: any, key: string) => void
+export declare function Output(options?: any): (target: any, key: string) => void
+";
+const CARD: &str = "import { Component, Directive, EventEmitter, Input, Output, Pipe, input, model } from '@angular/core'
+@Component({ selector: 'app-card', template: '' })
+export class Card {
+  @Input() title = ''
+  @Input('size') width = 1
+  @Input({ transform: Boolean }) open = false
+  user = input.required<{ id: number }>()
+  page = model(1)
+  @Output() picked = new EventEmitter<{ id: number }>()
+}
+@Directive({ selector: '[appMark], app-other' })
+export class Mark { @Input() appMark = '' }
+@Pipe({ name: 'shout' })
+export class ShoutPipe { transform(value: string, times?: number): string { return value } }
+@Component({ selector: 'app-list', template: '' })
+export class List<T> { @Input() items: T[] = [] }
+";
+
+fn declared<'a>(template: &'a str, component: &'a str, card: &'a str, config: &'a str) -> Project {
+    Project::new(&[
+        ("node_modules/@angular/core/index.d.ts", DECLARATIONS),
+        ("node_modules/@angular/common/index.d.ts", COMMON),
+        ("tsconfig.json", config),
+        (TEMPLATE, template),
+        (COMPONENT.0, component),
+        ("card.ts", card),
+    ])
+}
+
+#[test]
+fn inputs_outputs_and_pipes() {
+    let strict =
+        CONFIG.replacen('{', "{\"angularCompilerOptions\": { \"strictTemplates\": true }, ", 1);
+    for (template, expected) in [
+        (
+            "<app-card [title]=\"count\" [size]=\"'a'\" [width]=\"'a'\" [open]=\"''\" />",
+            vec!["2345 count", "2345 'a'"],
+        ),
+        (
+            "<app-card [user]=\"users[0]\" [title]=\"''\" /><app-card [user]=\"count\" />",
+            vec!["2345 count"],
+        ),
+        ("<app-card [(page)]=\"count\" /><app-card [(page)]=\"created\" />", vec!["2345 created"]),
+        (
+            "<app-card (picked)=\"$event.nope; $event.id\" (pageChange)=\"$event.nope\" (click)=\"$event.any\" />",
+            vec!["2339 nope", "2339 nope"],
+        ),
+        (
+            "<p [appMark]=\"count\" [id]=\"count\"></p><app-other [appMark]=\"count\" />",
+            vec!["2345 count", "2345 count"],
+        ),
+        (
+            "{{ 'a' | shout: 1 }}{{ count | shout }}{{ ('a' | shout).nope }}",
+            vec!["2345 count", "2339 nope"],
+        ),
+        (
+            "<app-list [items]=\"users\" [nope]=\"1\" /><app-unknown [a]=\"1\" (b)=\"$event.c\" />",
+            vec![],
+        ),
+    ] {
+        let source = format!("/*|*/{template}\n");
+        let mut found = errors(declared(&source, CLASS, CARD, &strict));
+        let mut expected = expected;
+        found.sort();
+        expected.sort_unstable();
+        assert_eq!(found, expected, "{template}");
+    }
+    // Without `strictTemplates` the types of inputs do not matter, those of other expressions do.
+    let source = "/*|*/<app-card [title]=\"count\" [size]=\"nope\" />\n";
+    assert_eq!(errors(declared(source, CLASS, CARD, CONFIG)), ["2339 nope"]);
+}
+
+#[test]
+fn names_of_other_components() {
+    let template = "<app-card [title]=\"''\" (picked)=\"count = 1\" />{{ '' | shout }}\n";
+    for (marked, expected) in [
+        (template.replace("[title", "[ti/*|*/tle"), "card.ts:4:title"),
+        (template.replace("(picked", "(pi/*|*/cked"), "card.ts:9:picked"),
+        (template.replace("app-card", "app-/*|*/card"), "card.ts:3:Card"),
+    ] {
+        let project = declared(&marked, CLASS, CARD, CONFIG);
+        let response: lsproto::DefinitionResponse =
+            project.typed(Method::TEXT_DOCUMENT_DEFINITION, "");
+        assert_eq!(project.show(response.locations), [expected], "{marked}");
+        project.close();
+    }
+    let marked = CARD.replace("title = ''", "ti/*|*/tle = ''");
+    let project = declared(template, CLASS, &marked, CONFIG);
+    let edit: lsproto::WorkspaceEdit =
+        project.typed(Method::TEXT_DOCUMENT_RENAME, r#","newName":"label""#);
+    assert_eq!(
+        project.apply(edit),
+        [
+            ("card.ts".to_string(), CARD.replace("title = ''", "label = ''")),
+            (TEMPLATE.to_string(), template.replace("[title]", "[label]")),
+        ]
+    );
+    project.close();
+    // The class is still a class for the module itself.
+    let marked = CARD.replace("class Card", "class Ca/*|*/rd");
+    let project = declared(template, CLASS, &marked, CONFIG);
+    let hover: lsproto::Hover = project.typed(Method::TEXT_DOCUMENT_HOVER, "");
+    assert!(format!("{hover:?}").contains("class Card"), "{hover:?}");
+    project.close();
+}

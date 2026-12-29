@@ -4,6 +4,7 @@
 //! send. A project that configures a mapper for a file extension gets that one instead.
 
 mod angular;
+mod angular_types;
 mod astro;
 mod code;
 mod expression;
@@ -132,8 +133,9 @@ fn transform(request: Request<'_>) -> TransformResultFiles {
 
 /// Translates the templates in the file's Angular components.
 pub fn embedded(file: P<SourceFile>) -> Vec<MappedResult> {
-    angular::inline(file)
+    angular_types::declarations(file)
         .into_iter()
+        .chain(angular::inline(file))
         .map(|output| MappedResult {
             mappings: Some(output.code.span_map()),
             diagnostic_directives: diagnostic_directives(&output),

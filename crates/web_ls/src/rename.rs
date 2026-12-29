@@ -49,7 +49,7 @@ fn adjust_file<'e>(
     }
 }
 
-fn offsets(document: &Document, range: lsproto::Range) -> (usize, usize) {
+pub fn offsets(document: &Document, range: lsproto::Range) -> (usize, usize) {
     (document.offset(range.start) as usize, document.offset(range.end) as usize)
 }
 
