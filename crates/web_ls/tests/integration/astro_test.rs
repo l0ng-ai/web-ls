@@ -80,6 +80,7 @@ fn go_to_definition() {
     for (template, expected) in [
         ("<Ca/*|*/rd title=\"a\" />", "Card.astro:1:"),
         ("<Card ti/*|*/tle=\"a\" />", "Card.astro:2:title"),
+        ("{Astro.pro/*|*/ps}", "astro.d.ts:2:props"),
     ] {
         let source = format!("---\nimport Card from './Card.astro'\n---\n{template}\n");
         let project = project(&[("index.astro", &source)]);

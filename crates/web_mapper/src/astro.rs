@@ -72,13 +72,15 @@ pub fn generate(file_name: &str, source: &str) -> Output {
                 });
             });
         }
+        // Without Astro's types `AstroGlobal` is `any`, and the properties are all that is known.
         let pieces = vec![
             Piece::Text("export default function ".to_string()),
             export_name(),
             Piece::Text(format!(
                 "(props: {props}): any {{}}\n\
                  type __VLS_Astro = import(\"astro\").AstroGlobal<{props}, typeof __VLS_export>;\n\
-                 declare const Astro: Readonly<Omit<__VLS_Astro, \"props\"> & {{ props: {props} }}>;\n"
+                 declare const Astro: string extends keyof __VLS_Astro ? {{ readonly props: {props}; readonly [name: string]: any }} : \
+                 Readonly<__VLS_Astro>;\n"
             )),
         ];
         edits.push(Edit { start: types, end: types, pieces });
