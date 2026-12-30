@@ -1470,7 +1470,7 @@ impl Server {
             }
 
             let lease = project::enter_checker_data_lease(&request_ctx);
-            let result = self.handle_request_or_notification(&request_ctx, &req);
+            let result = self.handle_request_or_notification(&request_ctx, &req, shutdown);
             drop(lease);
             match result {
                 // Preserve the exit handler's EOF for run(). Cancelling the dispatch
@@ -1666,6 +1666,7 @@ impl Server {
         self: &Arc<Self>,
         ctx: &Context,
         req: &Arc<RequestMessage>,
+        shutdown: bool,
     ) -> Result<Option<AsyncWorkImpl>, Error> {
         let ctx = lsproto::with_client_capabilities(ctx, self.client_capabilities_arc());
 
@@ -1714,6 +1715,10 @@ impl Server {
                 None => String::new(),
             };
             let do_async_work = match result {
+                // The exit handler signals normal termination with EOF. Do not log it as a failure.
+                Err(err) if shutdown && req.method == lsproto::EXIT_INFO.method && err.is_eof() => {
+                    return Err(err);
+                }
                 Err(err) => {
                     if let Some(resp) =
                         content_mapper_fallback_response(req.method, req.params.as_ref(), &err)
