@@ -16,6 +16,7 @@ They add:
 4. `tsrs_contentmapper::BuiltinContentMappers`: mappers that run inside the process
 5. `tsrs_lsp::extension`: the seam `web_ls` plugs into
 6. code embedded in source files, and files they refer to without importing them
+7. a successful end of `tsrs_lsp`'s server when `exit` follows `shutdown`
 
 ## Change a patch
 
