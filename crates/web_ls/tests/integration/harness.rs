@@ -81,7 +81,8 @@ impl Project {
         let borrowed: Vec<(&str, &str)> =
             project_files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
         let mut options = test_server_options("/p", &borrowed);
-        options.extension = Some(WebExtension::new());
+        let extension = WebExtension::new();
+        options.extension = Some(Arc::<WebExtension>::clone(&extension));
         let applied = Arc::<Mutex<Vec<lsproto::WorkspaceEdit>>>::default();
         let edits = Arc::clone(&applied);
         let acknowledge = acknowledge_registrations();
@@ -108,6 +109,7 @@ impl Project {
         assert!(response.error.is_none(), "initialize failed");
         client.send_notification(lsproto::INITIALIZED_INFO, lsproto::InitializedParams::default());
         client.server.init_complete().wait();
+        extension.wait_until_indexed();
         let project = Project { client, close, files: project_files, path, start, end, applied };
         let text = project.text(&project.path).to_string();
         project.client.send_notification(

@@ -63,6 +63,14 @@ impl WebExtension {
         Arc::default()
     }
 
+    /// Waits until the files of the workspace are indexed. Completion and links do not wait: until then they offer
+    /// what is indexed so far. Returns at once if the server is not initialized.
+    pub fn wait_until_indexed(&self) {
+        if let Some(index) = self.index.get() {
+            index.wait_until_scanned();
+        }
+    }
+
     fn workspace(&self) -> Option<Workspace> {
         Some(Workspace {
             index: Arc::clone(self.index.get()?),
