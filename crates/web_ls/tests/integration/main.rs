@@ -1,5 +1,6 @@
 mod angular_test;
 mod astro_test;
+mod formatting_test;
 mod harness;
 mod library_test;
 #[expect(dead_code, reason = "a copy of the client in tsrs_lsp's tests, which use all of it")]

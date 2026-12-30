@@ -11,6 +11,7 @@ mod component;
 mod data;
 mod document;
 mod features;
+mod formatting;
 mod imports;
 mod items;
 mod lint;
@@ -197,6 +198,10 @@ impl Workspace {
             return Ok(Value::Null);
         };
         Ok(match req.method {
+            Method::TEXT_DOCUMENT_FORMATTING => {
+                let params = req.unmarshal_params::<lsproto::DocumentFormattingParams>()?;
+                formatting::format(&document, params.options).to_json()
+            }
             Method::TEXT_DOCUMENT_DIAGNOSTIC => self.diagnostics(&document).to_json(),
             Method::TEXT_DOCUMENT_HOVER => {
                 let params = req.unmarshal_params::<lsproto::HoverParams>()?;

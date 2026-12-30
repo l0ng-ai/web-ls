@@ -31,6 +31,8 @@ tsrs_project.workspace = true
 tsrs_spanmap.workspace = true
 tsrs_vfs.workspace = true
 memchr.workspace = true
+malva = "0.16.2"
+markup_fmt = "0.28.0"
 rustc-hash.workspace = true
 
 
