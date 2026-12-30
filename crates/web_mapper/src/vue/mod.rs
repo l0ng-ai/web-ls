@@ -40,9 +40,14 @@ type __VLS_Any<T> = 0 extends 1 & T ? true : false;
 declare const __VLS_native: { [K in keyof import(\"vue\").NativeElements]: (props: import(\"vue\").NativeElements[K] & Record<string, unknown>) => void } & Record<string, (props: Record<string, any>) => void>;
 declare function __VLS_unknown(props: Record<string, any>): any;
 declare function __VLS_same<T>(props: T): T;
+type __VLS_Vue = typeof import(\"vue\");
+type __VLS_IsVue2 = __VLS_Any<__VLS_Vue> extends true ? false : __VLS_Vue extends { default: { extend: any; filter: any } } ? true : false;
+type __VLS_Define = __VLS_Any<__VLS_Vue> extends true ? any : __VLS_Vue extends { defineComponent: infer D } ? D : __VLS_Vue extends { default: { extend: infer D } } ? D : any;
+type __VLS_Rest = __VLS_IsVue2 extends true ? { [name: string]: unknown; [event: `on${string}`]: ((...args: any[]) => any) | {} | null | undefined } : Record<string, unknown>;
+declare function __VLS_filter<T>(filter: T): __VLS_Any<T> extends true ? (...args: any[]) => any : T extends (...args: any) => any ? T : (...args: any[]) => number;
 type __VLS_InstanceOf<T> = T extends new (...args: any) => infer I ? I : never;
-type __VLS_PropsOf<I> = I extends { $props: infer P } ? P : {};
-declare function __VLS_use<T>(component: T): __VLS_Any<T> extends true ? (props: Record<string, any>) => any : [T] extends [new (...args: any) => any] ? (props: __VLS_PropsOf<__VLS_InstanceOf<T>> & Record<string, unknown>) => __VLS_InstanceOf<T> : [T] extends [(...args: any) => any] ? T : (props: Record<string, any>) => any;
+type __VLS_PropsOf<I> = __VLS_IsVue2 extends true ? {} : I extends { $props: infer P } ? P : {};
+declare function __VLS_use<T>(component: T): __VLS_Any<T> extends true ? (props: Record<string, any>) => any : [T] extends [new (...args: any) => any] ? (props: __VLS_PropsOf<__VLS_InstanceOf<T>> & __VLS_Rest) => __VLS_InstanceOf<T> : [T] extends [(...args: any) => any] ? T : (props: Record<string, any>) => any;
 declare function __VLS_slot<T, K extends string>(component: T, name: K): T extends { $slots: infer S } ? K extends keyof S ? NonNullable<S[K]> extends (props: infer P, ...args: any) => any ? P : any : any : any;
 type __VLS_Each<T> = __VLS_Any<T> extends true ? any : T extends number ? [number, number] : T extends Iterable<infer U> ? [U, number] : [T[keyof T], Extract<keyof T, string>, number];
 declare function __VLS_each<T>(source: T): __VLS_Each<NonNullable<T>>[];
@@ -61,6 +66,7 @@ pub fn generate(file_name: &str, source: &str) -> Output {
     let lang = scripts.lang(source);
 
     let mut generator = Generator::new(source);
+    generator.setup = scripts.setup.map_or("", |script| script.content.text(source));
     generator.code.push(HELPERS);
     // Setup can use what the other script declares, which runs first.
     let push_normal =
@@ -100,9 +106,15 @@ pub fn generate(file_name: &str, source: &str) -> Output {
     let setup_end = generator.code.len();
     let normal = if scripts.setup.is_some() { first } else { push_normal(&mut generator.code) };
 
-    let extension = if matches!(lang, "tsx" | "jsx") { ".tsx" } else { ".ts" };
+    // The builds of version 2 take JSX in scripts of JavaScript.
+    let has_jsx = lang == "js"
+        && [scripts.normal, scripts.setup].iter().flatten().any(|script| {
+            let text = script.content.text(source);
+            text.contains("/>") || text.contains("</")
+        });
+    let extension = if has_jsx || matches!(lang, "tsx" | "jsx") { ".tsx" } else { ".ts" };
     let script_kind = if extension == ".tsx" { ScriptKind::TSX } else { ScriptKind::TS };
-    let Generator { code, expressions, tags, .. } = generator;
+    let Generator { code, expressions, tags, has_filters, .. } = generator;
 
     let edits = with_syntax_tree(file_name, &code.text, extension, script_kind, |file| {
         let mut script =
@@ -214,6 +226,13 @@ pub fn generate(file_name: &str, source: &str) -> Output {
         edits.push(Edit { start: links, end: links, pieces: links_text });
         let mut declarations = script.declarations();
         declarations.insert(0, Piece::Text("const __VLS_ctx = {} as __VLS_Names;\n".to_string()));
+        if has_filters {
+            // In version 3 a `|` is an operator, and what follows it a name like others.
+            let own = script.filters.as_deref().unwrap_or("{}");
+            declarations.insert(0, Piece::Text(format!(
+                "const __VLS_filters = {{}} as __VLS_IsVue2 extends true ? {own} & Record<string, any> : __VLS_Names;\n"
+            )));
+        }
         edits.push(Edit { start: types, end: types, pieces: declarations });
         if let Some(generic) = scripts.generic(source) {
             let (start, end) = script.generic_wrapper(source, generic, &code);

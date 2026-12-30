@@ -1113,7 +1113,7 @@ checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
 
 [[package]]
 name = "web_cli"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mimalloc-safe",
  "tsrs_cli",
@@ -1123,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "web_index"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "memchr",
  "rustc-hash",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "web_ls"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "malva",
  "markup_fmt",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "web_mapper"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "memchr",
  "rustc-hash",
@@ -1178,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "web_refactor"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rustc-hash",
  "tsrs_ast",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "web_syntax"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "memchr",
 ]

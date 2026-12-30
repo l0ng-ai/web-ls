@@ -33,6 +33,24 @@ implementation does not do either.
 - No undeclared names in generated code. The checker compares each to every global name to suggest a similar one, even
   if the problem is not shown: Angular templates went from 14 to 4 ms.
 - Only the helper types that a component uses: 15M of 52M instructions in a small Svelte component.
+- No `keyof` of the global interface for Angular selectors, which has hundreds of names with the packages. Looking each
+  name up with `__VLS_Angular extends { [P in N]: infer V }` keeps the time of an edit; `__VLS_Angular[N & keyof
+  __VLS_Angular]` took it from 8 to 61 ms in ng-matero (Angular Material), and in an application of 996 components the
+  checker gave up with "Excessive complexity" (2859).
+
+Checking the inputs and outputs of packages, before and after: the median of an edit in ms, in three alternating rounds
+on a shared Linux server, for up to 40 templates of each project, and the memory after them.
+
+| project | before | after | memory |
+| --- | --- | --- | --- |
+| realworld | 2.2 / 2.2 / 2.0 | 2.5 / 2.6 / 2.6 | 103 → 104 MB |
+| jira-clone (NG-ZORRO) | 2.3 / 2.6 / 3.7 | 2.9 / 2.5 / 3.3 | 162 → 173 MB |
+| ng-matero (Material) | 3.0 / 3.2 / 3.0 | 4.1 / 3.4 / 3.2 | 181 → 191 MB |
+| dspace-angular | 12.2 / 14.2 / 13.4 | 10.5 / 12.7 / 11.4 | 360 → 377 MB |
+| openMF web-app (Material) | 17.4 / 16.5 / 17.9 | 16.4 / 15.7 / 15.5 | 633 → 679 MB |
+
+Most of the memory is there after the start: every template has the helper types, and a package's types get a generated
+file for the components in them.
 
 ## Measured and rejected (do not redo)
 

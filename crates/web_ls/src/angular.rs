@@ -316,12 +316,14 @@ fn list(object: &str, name: &str) -> Option<(usize, usize)> {
     Some((start + 1, start + 1 + items.len()))
 }
 
+/// The names in a list of an object literal. What is not a name, such as `...shared`, stays as it is: nothing has that
+/// name, so what it stands for is not known.
 fn list_names(object: &str, name: &str) -> Vec<String> {
     let Some((start, end)) = list(object, name) else {
-        return Vec::new();
+        return property(object, name).map(|at| object[at..].to_string()).into_iter().collect();
     };
-    let items = split(&object[start..end], ',').into_iter();
-    items.map(|item| identifier(item).to_string()).filter(|name| !name.is_empty()).collect()
+    let name_of = |item| Some(identifier(item)).filter(|name| !name.is_empty()).unwrap_or(item);
+    split(&object[start..end], ',').into_iter().map(|item| name_of(item).to_string()).collect()
 }
 
 /// The names of the members that a class declares: `@Input() name`, `name = input(`.
@@ -588,10 +590,11 @@ impl Workspace {
             declaration.is_standalone.unwrap_or(by_default)
         };
 
-        let modules: FxHashMap<&str, &Module> = all()
-            .flat_map(|facts| &facts.modules)
-            .map(|module| (module.class.as_str(), module))
-            .collect();
+        // Modules in different files can have the same name. What any of them exports can be available.
+        let mut modules: FxHashMap<&str, Vec<&Module>> = FxHashMap::default();
+        for module in all().flat_map(|facts| &facts.modules) {
+            modules.entry(&module.class).or_default().push(module);
+        }
         let owner = scripts
             .iter()
             .flat_map(|facts| &facts.modules)
@@ -604,7 +607,9 @@ impl Workspace {
         };
         let mut names: FxHashSet<&str> = queue.iter().copied().collect();
         while let Some(name) = queue.pop() {
-            for exported in modules.get(name).into_iter().flat_map(|module| &module.exports) {
+            for exported in
+                modules.get(name).into_iter().flatten().flat_map(|module| &module.exports)
+            {
                 if names.insert(exported) {
                     queue.push(exported);
                 }

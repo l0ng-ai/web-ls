@@ -260,6 +260,21 @@ fn rename_keeps_kebab_case() {
 }
 
 #[test]
+fn a_bar_is_an_operator() {
+    for (template, expected) in [
+        ("<p :title=\"flags | other\" />{{ (flags | other).toFixed() }}/*|*/", vec![]),
+        (
+            "<p :title=\"flags as string | undefined\" />/*|*/",
+            vec!["2352 flags as string | undefined"],
+        ),
+        ("{{ flags | nope }}/*|*/", vec!["2339 nope"]),
+    ] {
+        let source = in_template("const flags = 1\nconst other = 2", template);
+        assert_eq!(problems(&[("App.vue", &source)]), expected, "{template}");
+    }
+}
+
+#[test]
 fn events_of_an_interface_with_calls() {
     let child = "<script setup lang=\"ts\">
 interface Emits { (e: 'update', id: number): void; (e: 'close'): void }

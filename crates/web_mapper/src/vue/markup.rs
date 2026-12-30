@@ -4,7 +4,7 @@ use tsrs_spanmap::{Feature, Kind};
 
 use super::template::{Attribute, Element, Node};
 use crate::code::{Code, LINK, Span};
-use crate::expression::{camelize, capitalize, closers, is_identifier};
+use crate::expression::{camelize, capitalize, closers, is_identifier, quoted};
 
 /// Generated text to look for names of the component in.
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +35,9 @@ pub struct Generator<'a> {
     pub expressions: Vec<Expression>,
     pub tags: Vec<Tag>,
     pub slots: Vec<Slot>,
+    /// The text of `<script setup>`.
+    pub setup: &'a str,
+    pub has_filters: bool,
     /// The conditions around the current element, as statements that leave a function if they do not hold.
     guards: Vec<String>,
     /// The variable of the component whose slots the current children are.
@@ -108,6 +111,81 @@ fn directive<'a>(source: &'a str, attribute: &Attribute) -> Directive<'a> {
     }
 }
 
+/// The value of `slot-scope`, how version 2 names the parameters of a slot.
+fn legacy_scope(source: &str, element: &Element) -> Option<Span> {
+    let is_template = element.tag.text(source) == "template";
+    let attribute = element.attributes.iter().find(|attribute| {
+        let name = attribute.name.text(source);
+        name == "slot-scope" || is_template && name == "scope"
+    })?;
+    attribute.value.filter(|value| {
+        let text = value.text(source);
+        !text.trim().is_empty() && closers(text).is_some_and(|closers| closers.is_empty())
+    })
+}
+
+/// The parts of `value | name | name(argument)`; empty if the text has another meaning in version 3.
+fn filters(source: &str, span: Span, setup: &str) -> Vec<Span> {
+    let text = span.text(source);
+    if !text.contains('|') || text.contains("=>") {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let (mut depth, mut quote, mut start) = (0_i32, None, 0);
+    let mut parts = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        match (quote, bytes[at]) {
+            (Some(_), b'\\') => at += 1,
+            (Some(open), byte) => quote = (byte != open).then_some(open),
+            (None, byte @ (b'"' | b'\'' | b'`')) => quote = Some(byte),
+            (None, b'(' | b'[' | b'{') => depth += 1,
+            (None, b')' | b']' | b'}') => depth -= 1,
+            (None, b'|') if bytes.get(at + 1) == Some(&b'|') => at += 1,
+            (None, b'|') if depth == 0 => {
+                parts.push(&text[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    if parts.is_empty() || depth != 0 || quote.is_some() {
+        return Vec::new();
+    }
+    parts.push(&text[start..]);
+    // `value as A | B` is a type.
+    let is_type = parts[0].split_ascii_whitespace().any(|word| matches!(word, "as" | "satisfies"));
+    let is_filter = |part: &&str| {
+        let part = part.trim();
+        let (name, rest) = part.split_at(part.find('(').unwrap_or(part.len()));
+        let name = name.trim_end();
+        // What the setup names can be a number; a filter is not in its scope.
+        let is_own = || {
+            setup
+                .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$'))
+                .any(|word| word == name)
+        };
+        // Nothing yet: the name is about to be written.
+        name.is_empty() && rest.is_empty()
+            || is_identifier(name)
+                && !is_own()
+                && (rest.is_empty()
+                    || rest.ends_with(')')
+                        && closers(&rest[1..rest.len() - 1]).is_some_and(|open| open.is_empty()))
+    };
+    if is_type || parts[0].trim().is_empty() || !parts[1..].iter().all(is_filter) {
+        return Vec::new();
+    }
+    let offset =
+        |part: &str| span.start as usize + (part.as_ptr() as usize - text.as_ptr() as usize);
+    parts
+        .iter()
+        .map(|part| Span::new(offset(part), offset(part) + part.len()))
+        .map(|part| if part.text(source).trim().is_empty() { part } else { part.trimmed(source) })
+        .collect()
+}
+
 /// A handler that is a function already, as opposed to statements to run.
 fn is_function(text: &str) -> bool {
     let text = text.trim();
@@ -177,6 +255,8 @@ impl<'a> Generator<'a> {
             expressions: Vec::new(),
             tags: Vec::new(),
             slots: Vec::new(),
+            setup: "",
+            has_filters: false,
             guards: Vec::new(),
             parent: None,
             counter: 0,
@@ -193,6 +273,40 @@ impl<'a> Generator<'a> {
         self.code.push("(");
         self.content(span);
         self.code.push(")");
+    }
+
+    /// Writes the value of an interpolation or a bound attribute, which can have the filters of version 2.
+    fn filtered(&mut self, span: Span) {
+        let parts = filters(self.source, span, self.setup);
+        let Some((&value, names)) = parts.split_first().filter(|(_, names)| !names.is_empty())
+        else {
+            self.expression(span);
+            return;
+        };
+        self.has_filters = true;
+        for &part in names.iter().rev() {
+            let text = part.text(self.source);
+            let name = &text[..text.find('(').unwrap_or(text.len())];
+            // Completion needs the space where a name will be.
+            let is_empty = name.trim().is_empty();
+            let length = if is_empty { name.len() } else { name.trim_end().len() };
+            let end = part.start + length as u32;
+            self.code.push("__VLS_filter(__VLS_filters.");
+            self.code.copy(self.source, Span { start: part.start, end }, Feature::All);
+            self.code.push(")(");
+        }
+        self.expression(value);
+        for part in names {
+            let text = part.text(self.source);
+            if let Some(open) = text.find('(') {
+                let arguments = Span { start: part.start + open as u32 + 1, end: part.end - 1 };
+                if !arguments.text(self.source).trim().is_empty() {
+                    self.code.push(", ");
+                    self.content(arguments);
+                }
+            }
+            self.code.push(")");
+        }
     }
 
     fn content(&mut self, span: Span) {
@@ -227,7 +341,7 @@ impl<'a> Generator<'a> {
         for node in nodes {
             match node {
                 Node::Interpolation(span) => {
-                    self.expression(*span);
+                    self.filtered(*span);
                     self.code.push(";\n");
                 }
                 Node::Element(element) => self.conditional(element, &mut chain),
@@ -240,6 +354,27 @@ impl<'a> Generator<'a> {
         if element.attributes.iter().any(|a| a.name.text(self.source) == "v-pre") {
             return;
         }
+        // The conditions of the element can use the parameters.
+        if let Some(scope) = legacy_scope(self.source, element) {
+            chain.clear();
+            self.code.push("{\nconst ");
+            self.code.copy(self.source, scope, Feature::All);
+            match self.parent.clone() {
+                Some(parent) => {
+                    let name = element.value(self.source, "slot").unwrap_or("default");
+                    self.code.push(&format!(" = __VLS_slot({parent}, {});\n", quoted(name)));
+                }
+                None => self.code.push(" = {} as any;\n"),
+            }
+            self.branch(element, chain);
+            chain.clear();
+            self.code.push("}\n");
+            return;
+        }
+        self.branch(element, chain);
+    }
+
+    fn branch(&mut self, element: &Element, chain: &mut Vec<String>) {
         let mut condition = None;
         let mut is_else = false;
         for attribute in &element.attributes {
@@ -527,6 +662,7 @@ impl<'a> Generator<'a> {
                 (Directive::Static, None) => self.code.push("true"),
                 (Directive::On(_), Some(value)) => self.handler(value),
                 (Directive::On(_), None) => self.code.push("() => {}"),
+                (Directive::Bind(_), Some(value)) => self.filtered(value),
                 (_, Some(value)) => self.expression(value),
                 // `:name` is short for `:name="name"`.
                 (_, None) => {

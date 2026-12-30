@@ -63,7 +63,14 @@ fn angular() {
         f()\" #r>{{ a ? b : c | slice: 0:(e | x) }}</p>\n<ng-template #c let-i=\"index\"><li *ngFor=\"let q of qs; \
         trackBy: t; index as i\" title=\"a {{ q }} b\" [(m)]=\"n\">{{ i }}</li></ng-template>\n@if (a; as z) { {{ z }} \
         } @else if (b) { x@y.z } @else { <br> }\n@for (u of us; track u.id; let k = $index, l = $last) { {{ k }} } \
-        @empty { 0 }\n@switch (s) { @case (1) { a } @default { b } }\n@let v = a['x'] || b; @defer (when v) { {{ v }} } \
+        @empty { 0 }\n@switch (s) { @case (1) { a } @default { b } }\n@let v = a['x'] || b; {{ { é: [a ? b | c : d, `|${e | f: 'é\\é'}`] } | g }} @defer (when v) { {{ v }} } \
         @placeholder { }\n",
     );
+    for source in [
+        format!("{{{{ {}a | b{} }}}}", "(".repeat(1000), ")".repeat(1000)),
+        format!("{{{{ a{} }}}}", " | b".repeat(1000)),
+        format!("{{{{ {}a | b }}}}", "a ? b : ".repeat(1000)),
+    ] {
+        check("/p/a.component.html", &source);
+    }
 }

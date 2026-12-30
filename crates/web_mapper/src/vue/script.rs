@@ -13,7 +13,7 @@ use super::template::Element;
 use crate::code::{Code, Edit, Piece, Span};
 use crate::expression::quoted;
 use crate::scope::declared_names;
-use crate::{export, export_name};
+use crate::{export, export_name, export_with_type};
 
 /// The script blocks of a file.
 pub struct Blocks<'a> {
@@ -55,9 +55,13 @@ pub struct Script {
     /// Names of the `components` option.
     pub components: Vec<String>,
     pub edits: Vec<Edit>,
+    /// The type of the `filters` option of version 2.
+    pub filters: Option<String>,
     file: Option<P<SourceFile>>,
     has_setup: bool,
     has_options: bool,
+    /// Whether the component is a class.
+    is_class: bool,
     is_generic: bool,
     /// The imports of the setup script.
     imports: Vec<P<Node>>,
@@ -103,6 +107,8 @@ impl Script {
                 }
                 if statement.kind() == Kind::ExportAssignment {
                     script.default_export(statement, code);
+                } else if statement.kind() == Kind::ClassDeclaration {
+                    script.default_class(statement, code);
                 }
             }
         }
@@ -163,16 +169,74 @@ impl Script {
         };
         if let Some(options) = options {
             self.component_names(options);
+            self.own_filters(options, code);
         }
-        let open = if is_object { "({} as typeof import(\"vue\")).defineComponent(" } else { "(" };
+        let open = if is_object { "({} as __VLS_Define)(" } else { "(" };
         let end = expression.end().source_offset().unwrap_or_default();
         self.edits.push(Edit {
             start: self.start(statement),
             end: self.start(expression),
             pieces: vec![Piece::Text(format!("const __VLS_options = {open}"))],
         });
-        let _ = code;
         self.insert(end, ")".to_string());
+    }
+
+    /// `@Component export default class extends Vue { ... }` of version 2.
+    fn default_class(&mut self, class: P<Node>, code: &Code) {
+        let modifiers = class.modifier_nodes();
+        let find = |kind| modifiers.iter().copied().find(|modifier| modifier.kind() == kind);
+        let (Some(export), Some(default)) = (find(Kind::ExportKeyword), find(Kind::DefaultKeyword))
+        else {
+            return;
+        };
+        self.has_options = true;
+        self.is_class = true;
+        let end = |node: P<Node>| node.end().source_offset().unwrap_or_default();
+        self.edits.push(Edit { start: self.start(export), end: end(default), pieces: Vec::new() });
+        let name = class.name().map(|name| name.text().to_string());
+        if name.is_none() {
+            let rest = &code.text[end(default) as usize..end(class) as usize];
+            let keyword = rest.find("class").unwrap_or_default() + "class".len();
+            self.insert(end(default) + keyword as u32, " __VLS_Class".to_string());
+        }
+        let name = name.unwrap_or_else(|| "__VLS_Class".to_string());
+        self.insert(end(class), format!("\nconst __VLS_options = {name};\n"));
+        for modifier in modifiers.iter().filter(|modifier| modifier.kind() == Kind::Decorator) {
+            let call = modifier.as_decorator().expression;
+            let options = (call.kind() == Kind::CallExpression)
+                .then(|| call.arguments().first().copied())
+                .flatten()
+                .filter(|options| options.kind() == Kind::ObjectLiteralExpression);
+            if let Some(options) = options {
+                self.component_names(options);
+                self.own_filters(options, code);
+            }
+        }
+        // The template is a part of the class: it uses what is private.
+        for modifier in class.members().iter().flat_map(|member| member.modifier_nodes()) {
+            if matches!(modifier.kind(), Kind::PrivateKeyword | Kind::ProtectedKeyword) {
+                self.edits.push(Edit {
+                    start: self.start(*modifier),
+                    end: end(*modifier),
+                    pieces: vec![Piece::Text("public".to_string())],
+                });
+            }
+        }
+    }
+
+    /// Moves the `filters` out of the options, whose type does not have them.
+    fn own_filters(&mut self, options: P<Node>, code: &Code) {
+        let filters = options.properties().iter().find_map(|property| {
+            let is_filters = property.kind() == Kind::PropertyAssignment
+                && property.name().is_some_and(|name| {
+                    name.kind() == Kind::Identifier && name.text() == "filters"
+                });
+            is_filters.then(|| property.initializer()).flatten()
+        });
+        if let Some(filters) = filters {
+            self.move_out(filters, code, "__VLS_ownFilters", "const __VLS_ownFilters = (", ");\n");
+            self.filters = Some("typeof __VLS_ownFilters".to_string());
+        }
     }
 
     fn component_names(&mut self, options: P<Node>) {
@@ -434,7 +498,8 @@ impl Script {
             Piece::Text(
                 ": __VLS_Component & (new (...args: any[]) => __VLS_Public);\n".to_string(),
             ),
-            export(),
+            // Other modules use a class as a type, too: `this.$refs.list as List`.
+            if self.is_class { export_with_type() } else { export() },
             Piece::Text("\n".to_string()),
         ]);
         pieces

@@ -6,6 +6,7 @@
 mod angular;
 mod angular_types;
 mod astro;
+pub mod binding;
 mod code;
 mod expression;
 mod scope;
@@ -27,6 +28,7 @@ use tsrs_core::arena::Region;
 use tsrs_core::{Locale, P, ScriptKind, TextRange, tspath};
 use tsrs_spanmap::{Feature, Kind};
 
+pub use angular::is_pipe;
 use code::Piece;
 pub use code::{Code, Span};
 
@@ -96,6 +98,17 @@ fn export_name() -> Piece {
 fn export() -> Piece {
     Piece::Source {
         text: "export default null! as typeof __VLS_export;".to_string(),
+        span: Span { start: 0, end: 0 },
+        kind: Kind::ATOM,
+        features: Feature::Definition | Feature::TypeDefinition,
+    }
+}
+
+/// Exports the component and the type of its instances.
+fn export_with_type() -> Piece {
+    Piece::Source {
+        text: "type __VLS_export = InstanceType<__VLS_Component>;\nexport default __VLS_export;"
+            .to_string(),
         span: Span { start: 0, end: 0 },
         kind: Kind::ATOM,
         features: Feature::Definition | Feature::TypeDefinition,
