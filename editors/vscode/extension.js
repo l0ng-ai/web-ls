@@ -1,5 +1,7 @@
 // Starts web-ls and connects it to the editor; everything else is the server's.
 
+const fs = require("node:fs");
+const path = require("node:path");
 const vscode = require("vscode");
 const { LanguageClient, TransportKind } = require("vscode-languageclient/node");
 
@@ -23,10 +25,18 @@ const AUTO_INSERT = new Set([">", "/", "="]);
 /** @type {LanguageClient | undefined} */
 let client;
 
+/** The binary the user names, the one packaged with the extension, or the one in PATH. */
+function serverPath() {
+  const configured = vscode.workspace.getConfiguration("web-ls").get("path", "");
+  const name = process.platform === "win32" ? "web-ls.exe" : "web-ls";
+  const packaged = path.join(__dirname, "server", name);
+  return configured || (fs.existsSync(packaged) ? packaged : name);
+}
+
 function createClient() {
   const config = vscode.workspace.getConfiguration("web-ls");
   const server = {
-    command: config.get("path", "web-ls"),
+    command: serverPath(),
     args: ["--stdio"],
     transport: TransportKind.stdio,
   };
@@ -45,8 +55,8 @@ function createClient() {
           const result = await next(document, position, context, token);
           for (const item of Array.isArray(result) ? result : (result?.items ?? [])) {
             const text = item.insertText?.value ?? "";
-            // The value comes next: suggest it.
-            if (/^[-\w]+: \$0;$|^[-:\w]+="\$0"$/.test(text)) {
+            // The value comes next: suggest it. An item can have a command of its own, such as an import.
+            if (!item.command && /^[-\w]+: \$0;$|^[-:\w]+="\$0"$/.test(text)) {
               item.command = { command: "editor.action.triggerSuggest", title: "Suggest" };
             }
           }
