@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# A workspace of its own, with tsrs's lints and dependencies.
+exclude = ["vendor/tsrs"]
 
 [workspace.package]
 version = "0.25.0"
@@ -19,23 +21,22 @@ web_ls = { path = "crates/web_ls" }
 web_mapper = { path = "crates/web_mapper" }
 web_refactor = { path = "crates/web_refactor" }
 web_syntax = { path = "crates/web_syntax" }
-# The branch `web-ls-patches`: a commit of oxc-project/tsrs with the patches this server needs (docs/TSRS.md). All
-# tsrs crates must name the same `rev`; tools/tsrs-rev.mjs changes it.
-tsrs_ast = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_astnav = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_checker = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_cli = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_contentmapper = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_core = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_lint = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_ls = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_lsp = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_lsproto = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_parser = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_project = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_scanner = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_spanmap = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
-tsrs_vfs = { git = "https://github.com/l0ng-ai/tsrs", rev = "36bd73477bf922f832819c2a11a3efb1e7645c82" }
+# tsrs with the patches this server needs (docs/TSRS.md).
+tsrs_ast = { path = "vendor/tsrs/crates/tsrs_ast" }
+tsrs_astnav = { path = "vendor/tsrs/crates/tsrs_astnav" }
+tsrs_checker = { path = "vendor/tsrs/crates/tsrs_checker" }
+tsrs_cli = { path = "vendor/tsrs/crates/tsrs_cli" }
+tsrs_contentmapper = { path = "vendor/tsrs/crates/tsrs_contentmapper" }
+tsrs_core = { path = "vendor/tsrs/crates/tsrs_core" }
+tsrs_lint = { path = "vendor/tsrs/crates/tsrs_lint" }
+tsrs_ls = { path = "vendor/tsrs/crates/tsrs_ls" }
+tsrs_lsp = { path = "vendor/tsrs/crates/tsrs_lsp" }
+tsrs_lsproto = { path = "vendor/tsrs/crates/tsrs_lsproto" }
+tsrs_parser = { path = "vendor/tsrs/crates/tsrs_parser" }
+tsrs_project = { path = "vendor/tsrs/crates/tsrs_project" }
+tsrs_scanner = { path = "vendor/tsrs/crates/tsrs_scanner" }
+tsrs_spanmap = { path = "vendor/tsrs/crates/tsrs_spanmap" }
+tsrs_vfs = { path = "vendor/tsrs/crates/tsrs_vfs" }
 memchr = "2"
 mimalloc-safe = { version = "0.2.0", features = ["v3", "no_thp"] }
 rustc-hash = "2"

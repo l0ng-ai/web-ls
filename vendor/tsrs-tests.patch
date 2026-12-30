@@ -1,0 +1,64 @@
+diff --git a/crates/tsrs_compiler/tests/integration/contentmapper_test.rs b/crates/tsrs_compiler/tests/integration/contentmapper_test.rs
+index 969ecf4..ed45484 100644
+--- a/crates/tsrs_compiler/tests/integration/contentmapper_test.rs
++++ b/crates/tsrs_compiler/tests/integration/contentmapper_test.rs
+@@ -131,6 +131,7 @@ fn new_content_mapper_program_with_output_extensions(
+     );
+     config.parsed_config.content_mappers = vec![Mapper {
+         definition: Definition {
++            referenced_only: false,
+             package: "vue".to_string(),
+             extensions: vec![".vue".to_string()],
+             include: None,
+@@ -576,6 +577,7 @@ fn test_content_mapper_missing_source_file() {
+     );
+     config.parsed_config.content_mappers = vec![Mapper {
+         definition: Definition {
++            referenced_only: false,
+             package: "vue".to_string(),
+             extensions: vec![".vue".to_string()],
+             ..Default::default()
+@@ -1060,6 +1062,7 @@ fn include_mapper(
+ ) -> Mapper {
+     Mapper {
+         definition: Definition {
++            referenced_only: false,
+             package: package.to_string(),
+             extensions: extensions.iter().map(ToString::to_string).collect(),
+             include,
+diff --git a/crates/tsrs_lsp/tests/integration/lsptestutil.rs b/crates/tsrs_lsp/tests/integration/lsptestutil.rs
+index bd5eecf..1063d44 100644
+--- a/crates/tsrs_lsp/tests/integration/lsptestutil.rs
++++ b/crates/tsrs_lsp/tests/integration/lsptestutil.rs
+@@ -365,6 +365,7 @@ pub fn test_server_options(cwd: &str, files: &[(&str, &str)]) -> ServerOptions {
+         spawn: None,
+         progress_delay: Duration::ZERO,
+         set_parent_process_id: None,
++        extension: None,
+     }
+ }
+ 
+diff --git a/crates/tsrs_lsp/tests/integration/server_test.rs b/crates/tsrs_lsp/tests/integration/server_test.rs
+index 7d6a961..92b44f4 100644
+--- a/crates/tsrs_lsp/tests/integration/server_test.rs
++++ b/crates/tsrs_lsp/tests/integration/server_test.rs
+@@ -60,6 +60,7 @@ fn options(out: Box<dyn Writer>) -> ServerOptions {
+         spawn: None,
+         progress_delay: std::time::Duration::ZERO,
+         set_parent_process_id: None,
++        extension: None,
+     }
+ }
+ 
+diff --git a/tasks/fourslash_server/src/unix.rs b/tasks/fourslash_server/src/unix.rs
+index d1014ed..5854087 100644
+--- a/tasks/fourslash_server/src/unix.rs
++++ b/tasks/fourslash_server/src/unix.rs
+@@ -255,6 +255,7 @@ fn run_server(
+         spawn,
+         progress_delay: Duration::ZERO,
+         set_parent_process_id: None,
++        extension: None,
+     });
+     let ctx = Context::background();
+     server.set_compiler_options_for_inferred_projects(&ctx, Some(P::new(options)));
