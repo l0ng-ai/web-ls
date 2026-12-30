@@ -37,6 +37,8 @@ tsrs_project = { path = "vendor/tsrs/crates/tsrs_project" }
 tsrs_scanner = { path = "vendor/tsrs/crates/tsrs_scanner" }
 tsrs_spanmap = { path = "vendor/tsrs/crates/tsrs_spanmap" }
 tsrs_vfs = { path = "vendor/tsrs/crates/tsrs_vfs" }
+malva = "0.16.2"
+markup_fmt = "0.28.0"
 memchr = "2"
 mimalloc-safe = { version = "0.2.0", features = ["v3", "no_thp"] }
 rustc-hash = "2"
