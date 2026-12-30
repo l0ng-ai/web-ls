@@ -14,6 +14,8 @@ use web_syntax::markup::{self, Language};
 
 use crate::Workspace;
 use crate::document::Document;
+use crate::imports::{Imports, Insertion, imports, quote_of, relative_path, statement};
+use crate::project::Project;
 
 /// A property of a component.
 pub struct Property {
@@ -91,9 +93,18 @@ pub fn interface(
 /// A component that can be the name of a tag.
 pub struct Component {
     pub name: String,
-    /// The file it is in and the specifier for it, if it is not imported yet.
-    pub file: Option<String>,
+    pub import: Import,
+    /// What it is imported from.
     pub detail: String,
+}
+
+/// What it takes to use a component.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Import {
+    /// The script has it, or the whole project does.
+    Present,
+    Default,
+    Named,
 }
 
 /// `user-card.vue`, `UserCard.vue` and `UserCard/index.vue` are `UserCard`.
@@ -111,41 +122,6 @@ fn name_of_file(path: &str) -> Option<String> {
         })
         .collect();
     name.starts_with(|c: char| c.is_ascii_alphabetic()).then_some(name)
-}
-
-/// The names that import declarations bind, with what they import from.
-fn imports(script: &str) -> Vec<(&str, &str)> {
-    let mut found = Vec::new();
-    let mut rest = script;
-    while let Some(at) = rest.find("import") {
-        let is_start = rest[..at].trim_end_matches([' ', '\t']).ends_with(['\n', ';', '>'])
-            || rest[..at].trim().is_empty();
-        rest = &rest[at + "import".len()..];
-        if !is_start || !rest.starts_with([' ', '{', '*']) {
-            continue;
-        }
-        let Some((clause, after)) = rest.split_once(" from ").or_else(|| rest.split_once("}from"))
-        else {
-            break;
-        };
-        // Another statement: `import "./a.css"`.
-        if clause.contains([';', '"', '\'', '(']) {
-            continue;
-        }
-        let after = after.trim_start();
-        let Some(quote) = after.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
-            continue;
-        };
-        let specifier = after[1..].split(quote).next().unwrap_or_default();
-        for name in clause.split([',', '{', '}']) {
-            let name = name.rsplit(" as ").next().unwrap_or(name).trim();
-            if !name.is_empty() && !clause.trim_start().starts_with("type ") {
-                found.push((name.trim_start_matches("type "), specifier));
-            }
-        }
-        rest = after;
-    }
-    found
 }
 
 /// The scripts of a component file, and the one new imports go to.
@@ -188,26 +164,37 @@ fn scripts(document: &Document, language: Language) -> Scripts {
 }
 
 impl Workspace {
-    /// The components a template in the document can use. Those that are not imported come with their file.
-    pub(crate) fn components(&self, document: &Document, language: Language) -> Vec<Component> {
+    /// The components a template in the document can use, and whether typing on gives others.
+    pub(crate) fn components(
+        &self,
+        document: &Document,
+        language: Language,
+        project: Option<&Project>,
+        typed: &str,
+    ) -> Result<(Vec<Component>, bool), lsproto::Error> {
         let mut components: BTreeMap<String, Component> = BTreeMap::new();
         let scripts = scripts(document, language);
         for script in &scripts.all {
             for (name, specifier) in imports(script.text(&document.text)) {
                 if name.starts_with(|c: char| c.is_ascii_uppercase()) {
                     let detail = specifier.to_string();
-                    let component = Component { name: name.to_string(), file: None, detail };
+                    let component =
+                        Component { name: name.to_string(), import: Import::Present, detail };
                     components.insert(name.to_string(), component);
                 }
             }
         }
         if language == Language::Vue {
-            for name in self.registered_components(&document.path) {
-                components.entry(name.clone()).or_insert(Component {
-                    name,
-                    file: None,
-                    detail: "components.d.ts".to_string(),
-                });
+            let registered = self.registered_components(&document.path);
+            let global = project.map_or_else(Vec::new, Project::global_components);
+            for (names, detail) in [(registered, "components.d.ts"), (global, "GlobalComponents")] {
+                for name in names {
+                    components.entry(name.clone()).or_insert(Component {
+                        name,
+                        import: Import::Present,
+                        detail: detail.to_string(),
+                    });
+                }
             }
         }
         let extensions: &[&str] = match language {
@@ -227,11 +214,31 @@ impl Workspace {
             let detail = specifier(document, &path);
             components.entry(name.clone()).or_insert(Component {
                 name,
-                file: Some(path.to_string()),
+                import: Import::Default,
                 detail,
             });
         }
-        components.into_values().collect()
+        let Some(project) = project else {
+            return Ok((components.into_values().collect(), false));
+        };
+        // Packages export too much to list all of it.
+        if typed.is_empty() {
+            return Ok((components.into_values().collect(), true));
+        }
+        let (exports, is_cut) =
+            project.components(&self.libraries, &self.index, language, typed)?;
+        let exports: Vec<Component> = exports
+            .into_iter()
+            .filter(|export| {
+                components.get(&export.name).is_none_or(|known| known.import != Import::Present)
+            })
+            .map(|export| Component {
+                name: export.name,
+                import: if export.is_default { Import::Default } else { Import::Named },
+                detail: export.module_specifier,
+            })
+            .collect();
+        Ok((components.into_values().chain(exports).collect(), is_cut))
     }
 
     /// The components that a build tool registers for the whole project, which it lists in a declaration file.
@@ -277,186 +284,61 @@ fn specifier(document: &Document, path: &str) -> String {
     relative
 }
 
-fn relative_path(directory: &str, path: &str) -> String {
-    let from: Vec<&str> = directory.split('/').filter(|part| !part.is_empty()).collect();
-    let to: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    let up = "../".repeat(from.len() - shared);
-    format!("{}{}", if up.is_empty() { "./" } else { &up }, to[shared..].join("/"))
-}
-
-/// Where and how the imports of a document are written, found once for all the components it can import.
+/// Adds components to the script of a document.
 pub struct Importer<'a> {
     document: &'a Document,
     language: Language,
+    /// Its script and where that starts. None if there is no script yet.
+    imports: Option<(usize, Imports<'a>)>,
     quote: char,
-    place: Place,
     /// Where to register a component whose script does not do it by itself.
     registry: Option<usize>,
-}
-
-enum Place {
-    /// There is no script yet.
-    NewScript,
-    /// An offset with what surrounds the statement there.
-    At { offset: usize, before: String, after: &'static str },
 }
 
 impl<'a> Importer<'a> {
     pub fn new(document: &'a Document, language: Language) -> Importer<'a> {
         let text = &*document.text;
-        let quote = if text.contains("from \"") || !text.contains("from '") { '"' } else { '\'' };
+        let quote = quote_of(text);
         let scripts = scripts(document, language);
-        let mut importer =
-            Importer { document, language, quote, place: Place::NewScript, registry: None };
-        let Some(script) = scripts.main else {
-            return importer;
-        };
-        let content = script.text(text);
-        let start = script.start as usize;
-        // After the last import, in the form of that one.
-        let mut last = None;
-        let mut offset = 0;
-        let mut is_open = false;
-        for line in content.split_inclusive('\n') {
-            let trimmed = line.trim();
-            is_open |= trimmed.starts_with("import ") || trimmed.starts_with("import{");
-            offset += line.len();
-            if is_open && trimmed.trim_end_matches(';').ends_with(['"', '\'']) {
-                last = Some((offset, line));
-                is_open = false;
-            }
-        }
-        let first = content.lines().find(|line| !line.trim().is_empty()).unwrap_or_default();
-        let model = last.map_or(first, |(_, line)| line);
-        let indent = &model[..model.len() - model.trim_start().len()];
-        let has_semicolon = last.is_none_or(|(_, line)| line.trim_end().ends_with(';'));
-        let (offset, is_new_line) = match last {
-            Some((offset, line)) => (start + offset, line.ends_with('\n')),
-            None if content.starts_with('\n') => (start + 1, true),
-            None => (start, false),
-        };
-        let line_break = if is_new_line { "" } else { "\n" };
-        importer.place = Place::At {
-            offset,
-            before: format!("{line_break}{indent}"),
-            after: match (has_semicolon, is_new_line || last.is_none()) {
-                (true, true) => ";\n",
-                (true, false) => ";",
-                (false, true) => "\n",
-                (false, false) => "",
-            },
-        };
-        if !scripts.is_setup {
+        let imports = scripts
+            .main
+            .map(|script| (script.start as usize, Imports::new(script.text(text), quote)));
+        let registry = scripts.main.filter(|_| !scripts.is_setup).and_then(|script| {
             const REGISTRY: &str = "components: {";
-            importer.registry = content.find(REGISTRY).map(|at| start + at + REGISTRY.len());
-        }
-        importer
+            let at = script.text(text).find(REGISTRY)?;
+            Some(script.start as usize + at + REGISTRY.len())
+        });
+        Importer { document, language, imports, quote, registry }
     }
 
     /// The edits that import the component, if it is not imported yet.
     pub fn edits(&self, component: &Component) -> Option<Vec<lsproto::TextEdit>> {
-        component.file.as_ref()?;
-        let edit = |offset: usize, new_text: String| lsproto::TextEdit {
+        let is_named = match component.import {
+            Import::Present => return None,
+            Import::Default => false,
+            Import::Named => true,
+        };
+        let edit = |(offset, new_text): Insertion| lsproto::TextEdit {
             range: self.document.range(Span::new(offset, offset)),
             new_text,
         };
-        let (name, quote) = (&component.name, self.quote);
-        let statement = format!("import {name} from {quote}{}{quote}", component.detail);
-        let mut edits = vec![match &self.place {
-            Place::NewScript => {
-                let block = match self.language {
-                    Language::Astro => format!("---\n{statement};\n---\n\n"),
-                    Language::Vue => {
-                        format!("<script setup lang=\"ts\">\n{statement};\n</script>\n\n")
-                    }
-                    _ => format!("<script lang=\"ts\">\n\t{statement};\n</script>\n\n"),
-                };
-                edit(0, block)
-            }
-            Place::At { offset, before, after } => {
-                edit(*offset, format!("{before}{statement}{after}"))
-            }
-        }];
-        edits.extend(self.registry.map(|at| edit(at, format!(" {name},"))));
+        let (name, specifier) = (&*component.name, &*component.detail);
+        let insertion = if let Some((start, imports)) = &self.imports {
+            let (at, text) = imports.add(name, specifier, is_named);
+            (start + at, text)
+        } else {
+            let statement = statement(name, specifier, is_named, self.quote);
+            let block = match self.language {
+                Language::Astro => format!("---\n{statement};\n---\n\n"),
+                Language::Vue => {
+                    format!("<script setup lang=\"ts\">\n{statement};\n</script>\n\n")
+                }
+                _ => format!("<script lang=\"ts\">\n\t{statement};\n</script>\n\n"),
+            };
+            (0, block)
+        };
+        let mut edits = vec![edit(insertion)];
+        edits.extend(self.registry.map(|at| edit((at, format!(" {name},")))));
         Some(edits)
-    }
-}
-
-/// A component or directive of an Angular project.
-pub struct Declaration {
-    /// The parts of its selector, such as `app-user` or `[appHighlight]`.
-    pub selectors: Vec<String>,
-    pub inputs: Vec<String>,
-    pub outputs: Vec<String>,
-    /// Whether it renders the element it is on as a template: `*name`.
-    pub is_structural: bool,
-}
-
-/// The names of the members that `starts` declare: `@Input() name`, `name = input(`.
-fn members(text: &str, decorator: &str, functions: &[&str]) -> Vec<String> {
-    let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
-    let mut names = Vec::new();
-    for (at, _) in text.match_indices(decorator) {
-        let rest = &text[at + decorator.len()..];
-        let Some((_, rest)) = rest.split_once(')') else {
-            continue;
-        };
-        let mut words = rest.split(|c: char| !is_name(c)).filter(|word| !word.is_empty());
-        let name =
-            words.find(|word| !matches!(*word, "set" | "get" | "public" | "readonly" | "override"));
-        names.extend(name.map(str::to_string));
-    }
-    for function in functions {
-        for (at, _) in text.match_indices(function) {
-            let rest = &text[at + function.len()..];
-            let before = text[..at].trim_end();
-            if rest.starts_with(['(', '<', '.'])
-                && let Some(before) = before.strip_suffix('=')
-            {
-                let before = before.trim_end();
-                let start = before.trim_end_matches(is_name).len();
-                names.push(before[start..].to_string());
-            }
-        }
-    }
-    names
-}
-
-impl Workspace {
-    /// What the component of an Angular template has in its `imports`.
-    pub(crate) fn declarations(&self, template: &str) -> Vec<Declaration> {
-        let component = format!("{}.ts", template.trim_end_matches(".html"));
-        let Some(text) = self.index.text(&component) else {
-            return Vec::new();
-        };
-        let directory = tspath::get_directory_path(&component);
-        imports(&text)
-            .into_iter()
-            .filter(|(_, specifier)| specifier.starts_with('.'))
-            .filter_map(|(name, specifier)| {
-                let path = tspath::resolve_path(&directory, &[specifier]);
-                let source = [format!("{path}.ts"), format!("{path}/index.ts")]
-                    .into_iter()
-                    .find_map(|path| self.index.text(&path))?;
-                let class = source.find(&format!("class {name}"))?;
-                let decorator = ["@Component", "@Directive"]
-                    .iter()
-                    .filter_map(|decorator| source[..class].rfind(decorator))
-                    .max()?;
-                let (_, selector) = source[decorator..class].split_once("selector")?;
-                let quote = selector.find(['"', '\'', '`'])?;
-                let selector = &selector[quote + 1..];
-                let selector = &selector[..selector.find(['"', '\'', '`'])?];
-                let body = &source[class..];
-                let body = &body[..body[1..].find("\n@").map_or(body.len(), |end| end + 1)];
-                Some(Declaration {
-                    selectors: selector.split(',').map(|part| part.trim().to_string()).collect(),
-                    is_structural: body.contains("TemplateRef"),
-                    inputs: members(body, "@Input(", &["input", "model"]),
-                    outputs: members(body, "@Output(", &["output", "model"]),
-                })
-            })
-            .collect()
     }
 }

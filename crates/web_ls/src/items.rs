@@ -63,6 +63,12 @@ impl Added<'_> {
         self
     }
 
+    /// Runs a command after the item was inserted.
+    pub fn command(self, command: Option<lsproto::Command>) -> Self {
+        self.item.command = command;
+        self
+    }
+
     /// Names the entry of the tables that explains the item (`explain`).
     pub fn explained(self, key: String) -> Self {
         self.item.data = Some(lsproto::CompletionItemData {

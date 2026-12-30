@@ -541,6 +541,19 @@ impl Index {
         names
     }
 
+    /// The TypeScript files without JSX, whether the index has read them or not.
+    pub fn plain_scripts(&self) -> Vec<Box<str>> {
+        self.refresh();
+        let mut paths = self.postponed.lock().unwrap().scripts.clone();
+        let state = self.state.read().unwrap();
+        paths.extend(state.files.keys().map(|path| Box::from(&**path)));
+        drop(state);
+        paths.retain(|path| is_plain_script(path));
+        paths.sort_unstable();
+        paths.dedup();
+        paths
+    }
+
     /// The indexed files with an extension, such as `.vue`.
     pub fn files_with_extension(&self, extension: &str) -> Vec<Arc<str>> {
         self.refresh();

@@ -1,12 +1,13 @@
 //! Runs the server in-process on a virtual project. `/*|*/` marks the cursor; `/*<*/` and `/*>*/` a selection.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use tsrs_lsproto::{self as lsproto, DocumentUri, Json, Method, Value};
+use tsrs_lsproto::{self as lsproto, DocumentUri, Json, Method, ResponseMessage, Value};
 use web_ls::WebExtension;
 
 use crate::lsptestutil::{
-    CloseClient, LSPClient, acknowledge_registrations, new_lsp_client, test_server_options,
+    CloseClient, LSPClient, ServerRequestHandler, acknowledge_registrations, new_lsp_client,
+    test_server_options,
 };
 
 const CONFIG: &str = r#"{"compilerOptions":{"noLib":true,"jsx":"preserve","strict":true}}"#;
@@ -27,6 +28,8 @@ pub struct Project {
     path: String,
     start: usize,
     end: usize,
+    /// The edits the server asked the client to apply.
+    applied: Arc<Mutex<Vec<lsproto::WorkspaceEdit>>>,
 }
 
 fn position(text: &str, offset: usize) -> lsproto::Position {
@@ -79,7 +82,22 @@ impl Project {
             project_files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
         let mut options = test_server_options("/p", &borrowed);
         options.extension = Some(WebExtension::new());
-        let (client, close) = new_lsp_client(options, Some(acknowledge_registrations()));
+        let applied = Arc::<Mutex<Vec<lsproto::WorkspaceEdit>>>::default();
+        let edits = Arc::clone(&applied);
+        let acknowledge = acknowledge_registrations();
+        let answer: ServerRequestHandler = Box::new(move |req| {
+            if req.method != lsproto::WORKSPACE_APPLY_EDIT_INFO.method {
+                return acknowledge(req);
+            }
+            let params = req.unmarshal_params::<lsproto::ApplyWorkspaceEditParams>().unwrap();
+            edits.lock().unwrap().push(params.edit);
+            Some(ResponseMessage {
+                id: req.id.clone(),
+                result: Some(tsrs_core::json::unmarshal(r#"{"applied":true}"#).unwrap()),
+                ..Default::default()
+            })
+        });
+        let (client, close) = new_lsp_client(options, Some(answer));
         let (response, _) = client.send_request(
             lsproto::INITIALIZE_INFO,
             lsproto::InitializeParams::from_json(
@@ -90,7 +108,7 @@ impl Project {
         assert!(response.error.is_none(), "initialize failed");
         client.send_notification(lsproto::INITIALIZED_INFO, lsproto::InitializedParams::default());
         client.server.init_complete().wait();
-        let project = Project { client, close, files: project_files, path, start, end };
+        let project = Project { client, close, files: project_files, path, start, end, applied };
         let text = project.text(&project.path).to_string();
         project.client.send_notification(
             lsproto::TEXT_DOCUMENT_DID_OPEN_INFO,
@@ -124,7 +142,7 @@ impl Project {
         &self.files.iter().find(|(p, _)| p == path).expect("no such file").1
     }
 
-    fn uri(&self) -> DocumentUri {
+    pub fn uri(&self) -> DocumentUri {
         DocumentUri(format!("file://{}", self.path))
     }
 
@@ -198,6 +216,20 @@ impl Project {
             .unwrap()
             .vs_on_auto_insert_response_item
             .map(|item| item.vs_text_edit.new_text)
+    }
+
+    /// Runs the command and returns the files with the edits that it makes.
+    pub fn execute(&self, command: &lsproto::Command) -> Vec<(String, String)> {
+        let params = lsproto::ExecuteCommandParams {
+            command: command.command.clone(),
+            arguments: command.arguments.clone(),
+            ..Default::default()
+        };
+        let params = tsrs_core::json::marshal(&params.to_json()).unwrap();
+        let method = lsproto::WORKSPACE_EXECUTE_COMMAND_INFO.method;
+        assert!(self.client.send_raw_request(method, &params).error.is_none());
+        let edit = self.applied.lock().unwrap().pop().expect("the server made no edit");
+        self.apply(edit)
     }
 
     pub fn resolve(&self, item: &lsproto::CompletionItem) -> lsproto::CompletionItem {

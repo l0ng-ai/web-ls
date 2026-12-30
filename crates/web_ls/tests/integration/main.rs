@@ -1,6 +1,7 @@
 mod angular_test;
 mod astro_test;
 mod harness;
+mod library_test;
 #[path = "../../../tsrs_lsp/tests/integration/lsptestutil.rs"]
 #[expect(dead_code, reason = "shared with tsrs_lsp's tests, which use all of it")]
 mod lsptestutil;

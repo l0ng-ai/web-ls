@@ -9,7 +9,7 @@ use web_syntax::{NameKind, Role, Span};
 use crate::Workspace;
 use crate::document::Document;
 use crate::items::Items;
-use crate::markup_completion::InterfaceAt;
+use crate::project::Project;
 use crate::tailwind;
 
 pub fn is_word(c: char) -> bool {
@@ -38,22 +38,22 @@ impl Workspace {
         document: &Document,
         position: lsproto::Position,
         trigger: Option<&str>,
-        interface: Option<InterfaceAt>,
-    ) -> Items {
+        project: Option<&Project>,
+    ) -> Result<Items, lsproto::Error> {
         let offset = document.offset(position);
         let is_space = trigger == Some(" ");
         if let Some(style) = document.style_at(offset) {
             // A space asks only for the value of a declaration: `color: `.
             let before = &style.source[..(offset - style.start) as usize];
             if is_space && !before.trim_end().ends_with(':') {
-                return self.items(document, offset, offset);
+                return Ok(self.items(document, offset, offset));
             }
-            return self.style_completion(document, &style, offset);
+            return Ok(self.style_completion(document, &style, offset));
         }
         if document.kind == FileKind::Markup {
-            return self.markup_completion(document, offset, is_space, interface);
+            return self.markup_completion(document, offset, is_space, project);
         }
-        self.items(document, offset, offset)
+        Ok(self.items(document, offset, offset))
     }
 
     pub(crate) fn class_names(&self, document: &Document, offset: u32) -> Items {

@@ -4,16 +4,19 @@
 //! reach the project system. Scripts and component files stay with TypeScript, which asks here first for the names
 //! that come from stylesheets.
 
+mod angular;
 mod color;
 mod completion;
 mod component;
 mod data;
 mod document;
 mod features;
+mod imports;
 mod items;
 mod lint;
 mod markup_completion;
 mod paths;
+mod project;
 mod rename;
 mod routes;
 mod structure;
@@ -35,11 +38,13 @@ use web_syntax::PositionEncoding;
 use web_syntax::markup::Language;
 
 use crate::document::Document;
+use crate::project::{Libraries, Project};
 
 #[derive(Default)]
 pub struct WebExtension {
     encoding: OnceLock<PositionEncoding>,
     index: OnceLock<Arc<Index>>,
+    libraries: Arc<Libraries>,
     snippets: OnceLock<bool>,
 }
 
@@ -47,6 +52,7 @@ pub struct WebExtension {
 #[derive(Clone)]
 pub(crate) struct Workspace {
     pub index: Arc<Index>,
+    pub libraries: Arc<Libraries>,
     pub encoding: PositionEncoding,
     /// Whether the client can place the cursor inside of completed text.
     pub snippets: bool,
@@ -60,6 +66,7 @@ impl WebExtension {
     fn workspace(&self) -> Option<Workspace> {
         Some(Workspace {
             index: Arc::clone(self.index.get()?),
+            libraries: Arc::clone(&self.libraries),
             encoding: self.encoding.get().copied().unwrap_or(PositionEncoding::Utf16),
             snippets: self.snippets.get().copied().unwrap_or_default(),
         })
@@ -214,7 +221,7 @@ impl Workspace {
                     .context
                     .as_ref()
                     .and_then(|context| context.trigger_character.as_deref());
-                self.completion(&document, params.position, trigger, None).response().to_json()
+                self.completion(&document, params.position, trigger, None)?.response().to_json()
             }
             Method::TEXT_DOCUMENT_DOCUMENT_SYMBOL => self.symbols(&document).to_json(),
             Method::TEXT_DOCUMENT_FOLDING_RANGE => {
@@ -290,6 +297,10 @@ impl Extension for WebExtension {
             let pattern = lsproto::FileOperationPattern { glob, ..filter.pattern };
             registration.filters.push(lsproto::FileOperationFilter { pattern, ..filter });
         }
+        capabilities.execute_command_provider = Some(lsproto::ExecuteCommandOptions {
+            commands: vec![angular::EDIT_COMMAND.to_string()],
+            ..Default::default()
+        });
         capabilities.color_provider = Json::from_json(&Value::Bool(true)).ok();
         capabilities.document_link_provider = Some(lsproto::DocumentLinkOptions::default());
     }
@@ -331,6 +342,7 @@ impl Extension for WebExtension {
         if let Some(index) = self.index.get() {
             for path in changes.iter().filter_map(|change| path_of(&change.uri)) {
                 index.file_changed(&path);
+                self.libraries.angular.file_changed(&path);
             }
         }
     }
@@ -340,6 +352,14 @@ impl Extension for WebExtension {
             let item = req.params.clone().unwrap_or_default();
             return Ok(match items::resolve(&item) {
                 Some(item) => Dispatch::Respond(Box::new(move || Ok(item))),
+                None => Dispatch::Pass,
+            });
+        }
+        if req.method == lsproto::WORKSPACE_EXECUTE_COMMAND_INFO.method {
+            let params = req.unmarshal_params::<lsproto::ExecuteCommandParams>()?;
+            let edit = params.arguments.as_ref().and_then(|arguments| arguments.first());
+            return Ok(match edit.filter(|_| params.command == angular::EDIT_COMMAND) {
+                Some(edit) => Dispatch::Edit(Box::new(lsproto::WorkspaceEdit::from_json(edit)?)),
                 None => Dispatch::Pass,
             });
         }
@@ -523,8 +543,8 @@ impl Extension for WebExtension {
             let (_, file) = ls.get_program_and_file(uri);
             return Ok(workspace.script_completion(&document, file, params.position));
         }
-        let interface = |position| component::interface(ctx, ls, uri, position);
-        let items = workspace.completion(&document, params.position, trigger, Some(&interface));
+        let project = Project { ctx, ls, uri };
+        let items = workspace.completion(&document, params.position, trigger, Some(&project))?;
         // Expressions are TypeScript's.
         Ok(match items.list.is_empty() {
             false => Some(items.response()),

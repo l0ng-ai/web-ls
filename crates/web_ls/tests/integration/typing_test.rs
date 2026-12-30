@@ -246,7 +246,7 @@ fn angular_template() {
     let component = (
         "a.component.ts",
         "import { Component } from '@angular/core';\nimport { IfAdmin, UserComponent } from './user';\n\
-         @Component({ selector: 'app-a', imports: [UserComponent], templateUrl: './a.component.html' })\n\
+         @Component({ selector: 'app-a', imports: [UserComponent, IfAdmin], templateUrl: './a.component.html' })\n\
          export class A {}\n",
     );
     let user = (

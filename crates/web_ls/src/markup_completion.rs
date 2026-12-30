@@ -1,21 +1,23 @@
 //! Completion in HTML and in the templates of components.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_lsproto::{self as lsproto, CompletionItemKind};
 use web_syntax::Span;
 use web_syntax::markup::{self, Language, Place, Tree};
 use web_syntax::{NameKind, html};
 
-use crate::component::{self, Interface};
+use crate::angular::Declaration;
+use crate::component::{self, Import, Interface};
 use crate::data;
 use crate::document::Document;
 use crate::items::{Added, Items};
 use crate::paths::use_of_attribute;
+use crate::project::Project;
 use crate::vocabulary::{self, Word};
 use crate::{Workspace, is_angular_template};
 
-/// Looks up what the component whose tag is at a position accepts.
-pub type InterfaceAt<'a> = &'a dyn Fn(lsproto::Position) -> Option<Interface>;
+/// How many declarations that are not imported yet one answer has.
+const MAX_IMPORTABLE: usize = 200;
 
 struct Request<'a> {
     workspace: &'a Workspace,
@@ -25,7 +27,7 @@ struct Request<'a> {
     is_angular: bool,
     tree: Tree,
     offset: u32,
-    interface: Option<InterfaceAt<'a>>,
+    project: Option<&'a Project<'a>>,
 }
 
 /// `onUpdateValue` -> `update-value`
@@ -59,6 +61,30 @@ fn lower_first(name: &str) -> String {
     first.into_iter().chain(characters).collect()
 }
 
+/// Whether the name has the letters in their order, like the client's filter.
+fn has_letters(name: &str, letters: &str) -> bool {
+    let mut characters = name.chars().map(|c| c.to_ascii_lowercase());
+    letters.chars().all(|letter| characters.any(|c| c == letter.to_ascii_lowercase()))
+}
+
+/// `*ngIf`, `[ngIf]` and `(ngIf)` without what is around the name.
+fn bare(attribute: &str) -> &str {
+    attribute.trim_matches(['*', '[', ']', '(', ')'])
+}
+
+/// Declarations with the name that the user can write for each.
+type Offers<'a> = Vec<(&'a str, &'a Declaration)>;
+
+/// The first ones by how well they fit what was typed, and whether that leaves some out.
+fn closest<'a>(mut offers: Offers<'a>, typed: &str) -> (Offers<'a>, bool) {
+    offers
+        .sort_by_key(|(name, declaration)| (!name.starts_with(typed), *name, declaration.class()));
+    offers.dedup_by_key(|(name, declaration)| (*name, declaration.class()));
+    let is_cut = offers.len() > MAX_IMPORTABLE;
+    offers.truncate(MAX_IMPORTABLE);
+    (offers, is_cut)
+}
+
 impl Request<'_> {
     fn items(&self, start: u32) -> Items {
         self.workspace.items(self.document, start, self.offset)
@@ -79,13 +105,13 @@ impl Request<'_> {
             .markdown(Some(word.documentation()))
     }
 
-    fn tags(&self, name: Span) -> Items {
+    fn tags(&self, name: Span) -> Result<Items, lsproto::Error> {
         let mut items = self.items(name.start);
         let typed = &self.text[name.start as usize..self.offset as usize];
         let is_root = self.is_root();
         // `<Table.Cell`: the members of a component are TypeScript's.
         if typed.contains('.') {
-            return items;
+            return Ok(items);
         }
         // Something after the name is a part of an existing tag.
         let is_new = !self.after().starts_with(|c: char| c.is_alphanumeric() || c == '-');
@@ -102,14 +128,17 @@ impl Request<'_> {
         }
         // The blocks of a Vue component are all there is outside of one.
         if is_root && self.language == Language::Vue {
-            return items;
+            return Ok(items);
         }
         let importer = component::Importer::new(self.document, self.language);
-        for component in self.workspace.components(self.document, self.language) {
+        let (components, is_incomplete) =
+            self.workspace.components(self.document, self.language, self.project, typed)?;
+        items.is_incomplete = is_incomplete && self.language != Language::Html;
+        for component in components {
             let label =
                 if typed.contains('-') { kebab(&component.name) } else { component.name.clone() };
             let edits = importer.edits(&component);
-            let is_imported = component.file.is_none();
+            let is_imported = component.import == Import::Present;
             items
                 .add(label, CompletionItemKind::CLASS)
                 .rank(if is_imported { 1 } else { 2 })
@@ -117,14 +146,12 @@ impl Request<'_> {
                 .edits(edits);
         }
         if self.is_angular {
-            for declaration in self.workspace.declarations(&self.document.path) {
-                let is_tag = |name: &&String| name.chars().all(|c| c.is_alphanumeric() || c == '-');
-                for selector in declaration.selectors.iter().filter(is_tag) {
-                    items.add(selector.as_str(), CompletionItemKind::CLASS).rank(1);
-                }
-            }
+            self.angular_tags(&mut items, typed)?;
         }
         for word in vocabulary::elements(self.language, self.is_angular) {
+            if items.list.iter().any(|item| item.label == word.name) {
+                continue;
+            }
             Self::add_word(&mut items, word, CompletionItemKind::KEYWORD).rank(3);
         }
         for tag in &data::html().tags {
@@ -138,7 +165,48 @@ impl Request<'_> {
                 .rank(if is_page { 6 } else { 5 })
                 .explained(format!("tag:{name}"));
         }
-        items
+        Ok(items)
+    }
+
+    fn angular_tags(&self, items: &mut Items, typed: &str) -> Result<(), lsproto::Error> {
+        let scope = self.workspace.angular_scope(&self.document.path);
+        let named = |list: &'_ [std::sync::Arc<Declaration>]| -> Vec<(String, usize)> {
+            let tags = list.iter().enumerate().flat_map(|(i, declaration)| {
+                let own = declaration.selectors.iter().filter(|own| own.attributes.is_empty());
+                own.filter_map(move |own| Some((own.tag.clone()?, i)))
+            });
+            tags.collect()
+        };
+        for (tag, i) in named(&scope.available) {
+            items.add(tag, CompletionItemKind::CLASS).rank(1).detail(scope.available[i].origin());
+        }
+        let Some(project) = self.project else {
+            return Ok(());
+        };
+        if typed.is_empty() {
+            items.is_incomplete = true;
+            return Ok(());
+        }
+        let found = named(&scope.importable);
+        let offers = found
+            .iter()
+            .filter(|(tag, _)| has_letters(tag, typed))
+            .map(|(tag, i)| (tag.as_str(), &*scope.importable[*i]))
+            .collect();
+        let (offers, is_cut) = closest(offers, typed);
+        items.is_incomplete |= is_cut;
+        let wanted: Vec<&Declaration> = offers.iter().map(|offer| offer.1).collect();
+        let commands = self.workspace.angular_imports(project, &scope, &wanted)?;
+        for (tag, declaration) in offers {
+            if let Some(command) = commands.get(declaration.class()) {
+                items
+                    .add(tag, CompletionItemKind::CLASS)
+                    .rank(2)
+                    .detail(format!("{} ({})", declaration.class(), declaration.origin()))
+                    .command(Some(command.clone()));
+            }
+        }
+        Ok(())
     }
 
     fn closing_tag(&self, name: Span) -> Items {
@@ -160,7 +228,12 @@ impl Request<'_> {
         if is_flag || has_value { name.to_string() } else { format!("{name}=\"$0\"") }
     }
 
-    fn attributes(&self, element: u32, name: Span, has_value: bool) -> Items {
+    fn attributes(
+        &self,
+        element: u32,
+        name: Span,
+        has_value: bool,
+    ) -> Result<Items, lsproto::Error> {
         let element = &self.tree.elements[element as usize];
         let tag = element.tag.text(self.text);
         let typed = &self.text[name.start as usize..self.offset as usize];
@@ -174,7 +247,7 @@ impl Request<'_> {
                     items.add(modifier, CompletionItemKind::KEYWORD);
                 }
             }
-            return items;
+            return Ok(items);
         }
 
         // What the element has already.
@@ -194,20 +267,20 @@ impl Request<'_> {
                     added.snippet(word.name);
                 }
             }
-            return items;
+            return Ok(items);
         }
 
         // `#name` belongs to the component, which can be the one around a `<template>`.
         if is_vue && (typed.starts_with('#') || typed.starts_with("v-slot:")) {
             self.slots(&mut items, element, typed);
-            return items;
+            return Ok(items);
         }
 
         let is_component = is_component_name(tag)
             || is_vue && tag.contains('-') && data::html().tag(tag).is_none();
         if is_component {
             let start = self.document.range(element.tag).start;
-            if let Some(interface) = self.interface.and_then(|find| find(start)) {
+            if let Some(interface) = self.project.and_then(|project| project.interface(start)) {
                 self.properties(&mut items, &interface, typed, has_value, &taken);
                 taken.extend(interface.properties.into_iter().map(|property| property.name));
             } else if self.language != Language::Astro {
@@ -216,10 +289,12 @@ impl Request<'_> {
                 }
             } else {
                 // TypeScript answers for the properties; its answer replaces this one.
-                return self.items(name.start);
+                return Ok(self.items(name.start));
             }
-        } else if self.is_angular {
-            self.angular_bindings(&mut items, tag, element, has_value);
+        }
+        let mut imports = FxHashMap::default();
+        if self.is_angular {
+            imports = self.angular_bindings(&mut items, element, name, has_value, &mut taken)?;
         }
 
         if self.language == Language::Astro && is_component {
@@ -238,7 +313,11 @@ impl Request<'_> {
             {
                 continue;
             }
-            let added = Self::add_word(&mut items, word, CompletionItemKind::KEYWORD).rank(6);
+            let command = imports.get(bare(word.name)).cloned();
+            let mut added = Self::add_word(&mut items, word, CompletionItemKind::KEYWORD).rank(6);
+            if let Some(command) = command {
+                added = added.detail(command.title.clone()).command(Some(command));
+            }
             if has_value {
                 added.snippet(word.name.trim_end_matches(':'));
             }
@@ -293,7 +372,7 @@ impl Request<'_> {
                 .rank(rank)
                 .explained(key);
         }
-        items
+        Ok(items)
     }
 
     /// An event of HTML, in the form that the language listens to it.
@@ -402,8 +481,7 @@ impl Request<'_> {
         }
         let prefix = if typed.starts_with('#') { "#" } else { "v-slot:" };
         let interface = current.and_then(|component| {
-            let find = self.interface?;
-            find(self.document.range(component.tag).start)
+            self.project?.interface(self.document.range(component.tag).start)
         });
         let mut names = interface.map_or_else(Vec::new, |interface| interface.slots);
         if !names.iter().any(|name| name == "default") {
@@ -414,55 +492,119 @@ impl Request<'_> {
         }
     }
 
+    /// The inputs, outputs and directives of an element. Returns the commands that import the directives which
+    /// `vocabulary` has, by name.
     fn angular_bindings(
         &self,
         items: &mut Items,
-        tag: &str,
         element: &markup::Element,
+        name: Span,
         has_value: bool,
-    ) {
-        for declaration in self.workspace.declarations(&self.document.path) {
-            let attribute = |selector: &str| {
-                selector
-                    .split_once('[')
-                    .and_then(|(_, rest)| rest.split([']', '=']).next())
-                    .map(str::to_string)
+        taken: &mut FxHashSet<String>,
+    ) -> Result<FxHashMap<String, lsproto::Command>, lsproto::Error> {
+        let tag = element.tag.text(self.text);
+        let typed = &self.text[name.start as usize..self.offset as usize];
+        let scope = self.workspace.angular_scope(&self.document.path);
+        let attributes = element.attributes.iter().filter(|attribute| attribute.name != name);
+        let written: FxHashSet<&str> =
+            attributes.map(|attribute| bare(attribute.name.text(self.text))).collect();
+        let known: FxHashSet<&str> =
+            vocabulary::directives(self.language, true).map(|word| bare(word.name)).collect();
+        // The attributes that put a directive on this element.
+        let attributes = |declaration: &'_ Declaration| -> Vec<String> {
+            let own = declaration.selectors.iter().filter(|own| own.can_be_on(tag));
+            own.filter_map(|own| own.missing_attribute(&written)).map(str::to_string).collect()
+        };
+        let mut add = |name: &str, declaration: &Declaration, command: Option<lsproto::Command>| {
+            let is_input = declaration.inputs.iter().any(|input| input == name);
+            let is_structural = declaration.is_structural && tag != "ng-template";
+            let label = if is_structural {
+                format!("*{name}")
+            } else if is_input && typed.starts_with('[') {
+                format!("[{name}]")
+            } else {
+                name.to_string()
             };
-            let is_on_element = declaration.selectors.iter().any(|selector| {
-                selector == tag
-                    || attribute(selector).is_some_and(|name| {
-                        element
-                            .attributes
-                            .iter()
-                            .any(|own| own.name.text(self.text).trim_matches(['[', ']']) == name)
-                    })
-            });
-            if !is_on_element {
-                for name in declaration.selectors.iter().filter_map(|own| attribute(own)) {
-                    if declaration.is_structural {
-                        let label = format!("*{name}");
-                        let text = Self::attribute_snippet(&label, false, has_value);
-                        items
-                            .push(label, text.clone(), CompletionItemKind::CLASS)
-                            .snippet(&text)
-                            .rank(3);
-                    } else {
-                        items.add(name, CompletionItemKind::CLASS).rank(3);
-                    }
+            let is_flag = !is_structural && !is_input;
+            let text = Self::attribute_snippet(&label, is_flag, has_value);
+            items
+                .push(label, text.clone(), CompletionItemKind::CLASS)
+                .snippet(&text)
+                .rank(if command.is_some() { 6 } else { 3 })
+                .detail(format!("{} ({})", declaration.class(), declaration.origin()))
+                .command(command);
+        };
+        for declaration in &scope.available {
+            for name in attributes(declaration) {
+                if !known.contains(&*name) {
+                    add(&name, declaration, None);
                 }
-                continue;
-            }
-            let mut add = |label: String, kind: CompletionItemKind| {
-                let text = Self::attribute_snippet(&label, false, has_value);
-                items.push(label, text.clone(), kind).snippet(&text).rank(1);
-            };
-            for name in &declaration.inputs {
-                add(format!("[{name}]"), CompletionItemKind::PROPERTY);
-            }
-            for name in &declaration.outputs {
-                add(format!("({name})"), CompletionItemKind::EVENT);
             }
         }
+        let mut commands = FxHashMap::default();
+        let mut is_cut = false;
+        if let Some(project) = self.project {
+            let letters = bare(typed);
+            let found: Vec<(String, &Declaration)> = scope
+                .importable
+                .iter()
+                .flat_map(|own| attributes(own).into_iter().map(move |name| (name, &**own)))
+                .collect();
+            let (own, others): (Offers, Offers) = found
+                .iter()
+                .map(|(name, declaration)| (name.as_str(), *declaration))
+                .partition(|(name, _)| known.contains(name));
+            let others = others
+                .into_iter()
+                .filter(|(name, _)| !letters.is_empty() && has_letters(name, letters))
+                .collect();
+            let (others, is_more) = closest(others, letters);
+            is_cut = is_more || letters.is_empty();
+            let wanted: Vec<&Declaration> =
+                own.iter().chain(&others).map(|(_, declaration)| *declaration).collect();
+            let imports = self.workspace.angular_imports(project, &scope, &wanted)?;
+            for (name, declaration) in others {
+                if let Some(command) = imports.get(declaration.class()) {
+                    add(name, declaration, Some(command.clone()));
+                }
+            }
+            for (name, declaration) in own {
+                if let Some(command) = imports.get(declaration.class()) {
+                    commands.entry(name.to_string()).or_insert_with(|| command.clone());
+                }
+            }
+        }
+        items.is_incomplete |= is_cut;
+        // What the components and directives on the element accept.
+        for declaration in &scope.available {
+            let is_on_element = declaration
+                .selectors
+                .iter()
+                .any(|own| own.can_be_on(tag) && own.missing_attribute(&written).is_none());
+            if !is_on_element {
+                continue;
+            }
+            let inputs = declaration.inputs.iter().map(|name| (format!("[{name}]"), name));
+            let outputs = declaration.outputs.iter().map(|name| (format!("({name})"), name));
+            for (label, name) in inputs.chain(outputs) {
+                if written.contains(&**name) || !taken.insert(label.clone()) {
+                    continue;
+                }
+                let is_input = label.starts_with('[');
+                if is_input && typed.starts_with('[') {
+                    taken.insert(name.clone());
+                }
+                let kind =
+                    if is_input { CompletionItemKind::PROPERTY } else { CompletionItemKind::EVENT };
+                let text = Self::attribute_snippet(&label, false, has_value);
+                items
+                    .push(label, text.clone(), kind)
+                    .snippet(&text)
+                    .rank(1)
+                    .detail(declaration.class());
+            }
+        }
+        Ok(commands)
     }
 
     fn value(&self, element: u32, attribute: u32, value: Span) -> Items {
@@ -616,18 +758,18 @@ impl Workspace {
         document: &Document,
         offset: u32,
         is_space: bool,
-        interface: Option<InterfaceAt>,
-    ) -> Items {
+        project: Option<&Project>,
+    ) -> Result<Items, lsproto::Error> {
         let empty = || self.items(document, offset, offset);
         let Some(language) = Language::from_path(&document.path) else {
-            return empty();
+            return Ok(empty());
         };
         let text = &*document.text;
         let tree = markup::parse(text, language);
         let place = tree.place(text, offset);
         let in_class = html::parse(text).class_values.iter().any(|value| value.touches(offset));
         if in_class {
-            return self.class_names(document, offset);
+            return Ok(self.class_names(document, offset));
         }
         let is_angular = language == Language::Html && is_angular_template(self, &document.path);
         let request = Request {
@@ -638,20 +780,20 @@ impl Workspace {
             is_angular,
             tree,
             offset,
-            interface,
+            project,
         };
-        match place {
+        Ok(match place {
             Some(Place::Attribute { element, name, has_value }) => {
-                request.attributes(element, name, has_value)
+                request.attributes(element, name, has_value)?
             }
             _ if is_space => empty(),
-            Some(Place::Tag(name)) => request.tags(name),
+            Some(Place::Tag(name)) => request.tags(name)?,
             Some(Place::ClosingTag(name)) => request.closing_tag(name),
             Some(Place::Value { element, attribute, value }) => {
                 request.value(element, attribute, value)
             }
             Some(Place::Text(word)) => request.text(word),
             None => empty(),
-        }
+        })
     }
 }
