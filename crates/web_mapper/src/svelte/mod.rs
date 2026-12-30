@@ -82,7 +82,7 @@ pub fn generate(file_name: &str, source: &str) -> Output {
     }
 
     let edits = with_syntax_tree(file_name, &code.text, ".ts", ScriptKind::TS, |file| {
-        let mut script = Script::new(file, &code);
+        let mut script = Script::new(file, &code, is_typescript);
         script.analyze(instance);
         let mut edits = Vec::new();
         let mut pieces = script.stores();
@@ -137,6 +137,7 @@ fn generic_parameters(script: &Element, source: &str) -> Option<Span> {
 struct Script<'a> {
     file: P<SourceFile>,
     code: &'a Code,
+    is_typescript: bool,
     bindings: FxHashSet<&'static str>,
     /// `export let`: the name others use, the variable, and whether it can be left out.
     properties: Vec<(&'static str, &'static str, bool)>,
@@ -151,10 +152,11 @@ struct Script<'a> {
 }
 
 impl<'a> Script<'a> {
-    fn new(file: P<SourceFile>, code: &'a Code) -> Script<'a> {
+    fn new(file: P<SourceFile>, code: &'a Code, is_typescript: bool) -> Script<'a> {
         Script {
             file,
             code,
+            is_typescript,
             bindings: FxHashSet::default(),
             properties: Vec::new(),
             exports: Vec::new(),
@@ -280,27 +282,13 @@ impl<'a> Script<'a> {
         }
     }
 
-    /// The generated module is TypeScript, so @type comments on JavaScript props would be ignored.
+    /// The type of `$props()` without an annotation: that of a `@type` comment, which the generated module ignores
+    /// since it is TypeScript, or what the defaults tell.
     fn untyped_props(&self, statement: P<SyntaxNode>, name: P<SyntaxNode>) -> Option<String> {
-        for doc in statement.jsdoc(Some(self.file.get())) {
-            if let Some(tags) = doc.as_jsdoc().tags
-                && let Some(tag) =
-                    tags.nodes().iter().find(|tag| tag.kind() == SyntaxKind::JSDocTypeTag)
-            {
-                let ty = tag.as_jsdoc_type_tag().type_expression.as_jsdoc_type_expression().type_;
-                let text = self.text(ty);
-                if !text.is_empty() {
-                    return Some(
-                        text.lines()
-                            .map(|line| {
-                                let line = line.trim_start();
-                                line.strip_prefix('*').unwrap_or(line)
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    );
-                }
-            }
+        if !self.is_typescript
+            && let Some(comment) = self.type_comment(statement)
+        {
+            return Some(comment);
         }
         if name.kind() != SyntaxKind::ObjectBindingPattern {
             return None;
@@ -325,6 +313,26 @@ impl<'a> Script<'a> {
             let _ = write!(fields, "{}?: {ty}; ", key.text());
         }
         (!fields.is_empty()).then(|| format!("{{ {fields}[key: string]: any }}"))
+    }
+
+    /// The type in the statement's `/** @type {...} */`.
+    fn type_comment(&self, statement: P<SyntaxNode>) -> Option<String> {
+        let kind = statement.jsdoc(Some(self.file.get())).iter().find_map(|doc| {
+            let tags = doc.as_jsdoc().tags?;
+            let tag = tags.nodes().iter().find(|tag| tag.kind() == SyntaxKind::JSDocTypeTag)?;
+            Some(tag.as_jsdoc_type_tag().type_expression.as_jsdoc_type_expression().type_)
+        })?;
+        let mut lines = self.text(kind).lines();
+        let mut text = lines.next().filter(|line| !line.is_empty())?.to_string();
+        for line in lines {
+            // Each line of the comment can start with a star. The lines stay apart: one can end in a comment.
+            let line = line.trim_start();
+            text.push('\n');
+            text.push_str(line.strip_prefix('*').unwrap_or(line));
+        }
+        // Another comment at the end would hide what follows.
+        text.push('\n');
+        Some(text)
     }
 
     /// Declares the type of the properties where the component's type can use it.

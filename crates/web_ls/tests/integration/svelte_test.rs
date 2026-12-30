@@ -138,6 +138,11 @@ fn javascript_props() {
             "pages",
             "toFixed",
         ),
+        (
+            "/** @type {{\n * size: string, // how large\n * pages: number\n * }} */\nconst { pages } = $props()",
+            "pages",
+            "toFixed",
+        ),
         ("const { pages = 10 } = $props()", "pages", "toFixed"),
         ("let { label: text = 'a', ...rest } = $props()", "text", "toUpperCase"),
         ("let { active = false } = $props()", "active", "valueOf"),
@@ -152,6 +157,19 @@ fn javascript_props() {
             "{script}"
         );
     }
+}
+
+#[test]
+fn type_comments_on_props() {
+    let any = "/*|*/<script>\n/** @type {*} */\nconst { pages } = $props()\n</script>\n{pages.any}";
+    assert_eq!(errors(project(&[("Page.svelte", any)])), Vec::<String>::new());
+    // TypeScript ignores them.
+    let source = "<script lang=\"ts\">\n/** @type {{ pages: number }} */\nconst { pages } = $props()\n</script>\n{pages/*|*/}";
+    let project = project(&[("Page.svelte", source)]);
+    let response: lsproto::HoverResponse = project.typed(Method::TEXT_DOCUMENT_HOVER, "");
+    project.close();
+    let text = response.hover.and_then(|hover| hover.contents.markup_content).map(|c| c.value);
+    assert!(text.as_ref().is_some_and(|text| text.contains("const pages: any")), "{text:?}");
 }
 
 #[test]
