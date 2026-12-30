@@ -48,7 +48,7 @@ impl Workspace {
             if is_space && !before.trim_end().ends_with(':') {
                 return Ok(self.items(document, offset, offset));
             }
-            return Ok(self.style_completion(document, &style, offset));
+            return Ok(self.style_completion(document, &style, offset, false));
         }
         if document.kind == FileKind::Markup {
             return self.markup_completion(document, offset, is_space, project);

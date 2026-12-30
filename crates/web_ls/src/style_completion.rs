@@ -300,7 +300,7 @@ impl Request<'_> {
         items
     }
 
-    fn complete(&self) -> Items {
+    fn complete(&self, inline: bool) -> Items {
         let source = self.style.source;
         let dialect = self.style.dialect;
         let sigil = source[..self.start as usize].chars().next_back();
@@ -356,7 +356,7 @@ impl Request<'_> {
 
         let property = statement.split(':').next().unwrap_or_default().trim_end();
         let block = self.style.sheet.block_at(self.position);
-        let in_block = block.is_some_and(|node| takes_declarations(self.style, node));
+        let in_block = inline || block.is_some_and(|node| takes_declarations(self.style, node));
         // `a:hover` in a block starts a rule, though `a` could be a property.
         let is_nested_selector = data::css().property(property).is_none()
             && (data::html().tag(property).is_some()
@@ -392,10 +392,10 @@ impl Request<'_> {
         if in_block && statement.is_empty() {
             self.properties(&mut items);
             // Rules can be in rules. The names of properties are the likely ones.
-            if !self.word().starts_with('-') {
+            if !inline && !self.word().starts_with('-') {
                 Self::elements(&mut items, 300);
             }
-        } else if !self.word().starts_with('-') {
+        } else if !inline && !self.word().starts_with('-') {
             Self::elements(&mut items, 0);
         }
         items
@@ -489,6 +489,7 @@ impl Workspace {
         document: &Document,
         style: &Style,
         offset: u32,
+        inline: bool,
     ) -> Items {
         let source = style.source;
         let position = offset - style.start;
@@ -516,7 +517,7 @@ impl Workspace {
         if css::is_comment(source, style.dialect, position) {
             return request.items();
         }
-        request.complete()
+        request.complete(inline)
     }
 }
 

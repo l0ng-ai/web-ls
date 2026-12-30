@@ -3,13 +3,14 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_lsproto::{self as lsproto, CompletionItemKind};
 use web_syntax::Span;
+use web_syntax::css::{self, Dialect};
 use web_syntax::markup::{self, Language, Place, Tree};
 use web_syntax::{NameKind, html};
 
 use crate::angular::Declaration;
 use crate::component::{self, Import, Interface};
 use crate::data;
-use crate::document::Document;
+use crate::document::{Document, Style};
 use crate::items::{Added, Items};
 use crate::paths::use_of_attribute;
 use crate::project::Project;
@@ -770,6 +771,24 @@ impl Workspace {
         let in_class = html::parse(text).class_values.iter().any(|value| value.touches(offset));
         if in_class {
             return Ok(self.class_names(document, offset));
+        }
+        if let Some(Place::Value { element, attribute, value }) = &place
+            && tree.elements[*element as usize].attributes[*attribute as usize]
+                .name
+                .text(text)
+                .eq_ignore_ascii_case("style")
+        {
+            let source = value.text(text);
+            if is_space && !source[..(offset - value.start) as usize].trim_end().ends_with(':') {
+                return Ok(empty());
+            }
+            let style = Style {
+                sheet: css::parse(source, Dialect::Css),
+                source,
+                start: value.start,
+                dialect: Dialect::Css,
+            };
+            return Ok(self.style_completion(document, &style, offset, true));
         }
         let is_angular = language == Language::Html && is_angular_template(self, &document.path);
         let request = Request {
