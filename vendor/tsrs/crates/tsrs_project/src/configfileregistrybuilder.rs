@@ -1046,6 +1046,13 @@ impl ParseConfigHost for ConfigFileRegistryBuilder {
         &self.session_options.current_directory
     }
 
+    fn builtin_content_mappers(&self) -> &[tsrs_tsoptions::Mapper] {
+        self.session_options
+            .builtin_content_mappers
+            .as_ref()
+            .map_or(&[], |builtin| builtin.mappers.as_slice())
+    }
+
     // configfileregistrybuilder.go:798
     fn is_content_mapper_package_allowed(&self, package_directory: &str) -> bool {
         let Some(initial_workspace_roots) = &self.session_options.initial_workspace_roots else {

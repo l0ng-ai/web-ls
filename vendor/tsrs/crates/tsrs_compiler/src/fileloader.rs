@@ -664,12 +664,11 @@ impl SourceFileParser<'_> {
                 if err.is_project_unavailable() {
                     debug_assert!(
                         !self.project_references.use_source_of_project_reference
-                            || (self.host.content_mapper_project().is_none()
-                                && !self
-                                    .project_references
-                                    .config
-                                    .compiler_options()
-                                    .is_some_and(|options| options.run_external_code.is_true())),
+                            || !(self
+                                .project_references
+                                .config
+                                .compiler_options()
+                                .is_some_and(|options| options.run_external_code.is_true())),
                         "content mapper `{label}` in `{}` returned ProjectUnavailable with external code enabled on a host using project reference sources",
                         config.config_name(),
                     );

@@ -18,7 +18,7 @@ use crate::findallreferences::{
 use crate::languageservice::LanguageService;
 use crate::lsconv::{Converters, Script};
 use crate::lsutil::{self, QuotePreference, UserPreferences};
-use crate::spanmap::Feature;
+use crate::spanmap::{self, Feature};
 use crate::symbols::is_inside_node_modules;
 use crate::utilities::{
     get_contextual_type_from_parent_or_ancestor_type_node,
@@ -291,7 +291,17 @@ impl LanguageService {
         };
         let (lsp_range, fidelity) =
             self.converters.to_lsp_range(&source_file, entry.text_range.get().unwrap());
-        if fidelity.is_exact() { Some(lsp_range) } else { None }
+        // tsrs-only: an alias of a built-in mapper is the name in another form, such as `my-name`, and the server's
+        // extension puts the new name in that form (tsrs_lsp extension.rs). Upstream leaves aliases as they are.
+        let is_alias = source_file
+            .content_mapper()
+            .starts_with(tsrs_tsoptions::contentmappers::BUILTIN_MAPPER_PREFIX)
+            && spanmap::alias_for_virtual_span(
+                Script::span_map(&source_file),
+                entry.text_range.get().unwrap(),
+            )
+            .is_some_and(|segment| segment.features.contains(Feature::Rename));
+        if fidelity.is_exact() || is_alias { Some(lsp_range) } else { None }
     }
 
     // getRenameInfoForNode performs detailed validation for a rename operation on a specific node.

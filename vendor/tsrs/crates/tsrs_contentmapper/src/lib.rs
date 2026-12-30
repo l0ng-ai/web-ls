@@ -6,17 +6,20 @@
 // Manifest, IsSupportedVirtualExtension, OptionPathSegment) is tsrs_tsoptions::contentmappers; it is re-exported here
 // so that `contentmapper::Mapper` reads as in Go.
 
+pub mod builtin;
 pub mod host;
 pub mod hostimpl;
 pub mod process;
 pub mod protocol_generated;
 pub mod transform;
 
+pub use builtin::*;
 pub use host::*;
 pub use hostimpl::*;
 pub use process::*;
 pub use protocol_generated::*;
 pub use transform::*;
+pub use tsrs_tsoptions::contentmappers::BUILTIN_MAPPER_PREFIX;
 pub use tsrs_tsoptions::{
     Definition, Manifest, Mapper, OptionPathSegment, is_supported_virtual_extension,
 };

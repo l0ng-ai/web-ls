@@ -98,6 +98,8 @@ pub struct SessionOptions {
     pub initial_workspace_folders: Vec<tsrs_ls::WorkspaceFolder>,
     pub debounce_delay: Duration,
     pub checker_pool_options: CheckerPoolOptions,
+    // tsrs-only (tsrs_contentmapper builtin.rs).
+    pub builtin_content_mappers: Option<contentmapper::BuiltinContentMappers>,
 }
 
 // (ATA is not ported: an `NpmExecutor` never starts a typings installer.)
@@ -252,6 +254,16 @@ pub struct Session {
 // a spawner is available; otherwise it returns nil, and configured content mappers are rejected by the
 // config-file gate.
 pub(crate) fn new_content_mapper_host(init: &SessionInit) -> Option<Arc<dyn contentmapper::Host>> {
+    let external = new_external_content_mapper_host(init);
+    match &init.options.builtin_content_mappers {
+        Some(builtin) => {
+            Some(Arc::new(contentmapper::CombinedHost { builtin: builtin.clone(), external }))
+        }
+        None => external,
+    }
+}
+
+fn new_external_content_mapper_host(init: &SessionInit) -> Option<Arc<dyn contentmapper::Host>> {
     if !init.options.run_external_code {
         return None;
     }
@@ -1780,7 +1792,7 @@ impl Session {
             return Ok(());
         };
         let mut selectors = Vec::new();
-        if self.options.run_external_code {
+        if self.options.run_external_code || self.options.builtin_content_mappers.is_some() {
             let content_mappers = snapshot.config_file_registry.content_mappers();
             selectors.reserve(
                 snapshot.inferred_project_content_mapper_extensions.len()
@@ -1794,6 +1806,16 @@ impl Session {
                 },
             ));
             selectors.extend(content_mappers.selectors.iter().cloned());
+            // tsrs-only: a client that starts a server with builtin mappers already sends it those files. Registering
+            // them again would show every result twice.
+            if let Some(builtin) = &self.options.builtin_content_mappers {
+                selectors.retain(|selector| {
+                    !builtin
+                        .mappers
+                        .iter()
+                        .any(|mapper| mapper.definition.extensions.contains(&selector.extension))
+                });
+            }
             selectors.sort();
             selectors.dedup();
         }

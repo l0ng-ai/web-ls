@@ -17,6 +17,9 @@ use tsrs_module::packagejson;
 use crate::gojson;
 use crate::tsconfigparsing::{ParseConfigHost, ResolverHost};
 
+// tsrs-only: starts the names of mappers that run inside the process (tsrs_contentmapper builtin.rs).
+pub const BUILTIN_MAPPER_PREFIX: &str = "builtin:";
+
 // Definition is a content mapper as declared in a tsconfig's "contentMappers": the npm package that
 // implements the mapper, its effective file extensions, and an optional project-relative include filter.
 // contentmapper.go:30

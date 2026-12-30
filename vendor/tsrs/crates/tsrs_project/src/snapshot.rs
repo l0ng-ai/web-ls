@@ -140,8 +140,18 @@ impl SnapshotHost {
             user_preferences,
             auto_imports,
             auto_imports_watch,
-            inferred_project_content_mappers: Vec::new(),
-            inferred_project_content_mapper_extensions: Vec::new(),
+            inferred_project_content_mappers: self
+                .options
+                .builtin_content_mappers
+                .as_ref()
+                .map_or_else(Vec::new, |builtin| builtin.mappers.clone()),
+            inferred_project_content_mapper_extensions: self
+                .options
+                .builtin_content_mappers
+                .iter()
+                .flat_map(|builtin| &builtin.mappers)
+                .flat_map(|mapper| mapper.definition.extensions.iter().cloned())
+                .collect(),
             content_mapper_watch_state: OnceLock::new(),
             builder_logs: LogTree::nil(),
             api_error: None,
@@ -641,6 +651,13 @@ impl Snapshot {
         if let Some(contributions) = &change.content_mapper_contributions {
             inferred_content_mappers.clone_from(&contributions.mappers);
             inferred_content_mapper_extensions.clone_from(&contributions.extensions);
+            for mapper in store.options.builtin_content_mappers.iter().flat_map(|b| &b.mappers) {
+                let extensions = &mapper.definition.extensions;
+                if !extensions.iter().any(|e| inferred_content_mapper_extensions.contains(e)) {
+                    inferred_content_mapper_extensions.extend(extensions.iter().cloned());
+                    inferred_content_mappers.push(mapper.clone());
+                }
+            }
         }
         let mut base_fs = FsRef::Host(Arc::clone(&store.fs));
         if let Some(fs) = &change.fs {

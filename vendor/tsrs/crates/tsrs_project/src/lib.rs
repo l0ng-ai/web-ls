@@ -47,3 +47,4 @@ pub use projectcollection::*;
 pub use session::*;
 pub use snapshot::*;
 pub use snapshothost::*;
+pub use tsrs_contentmapper::BuiltinContentMappers;

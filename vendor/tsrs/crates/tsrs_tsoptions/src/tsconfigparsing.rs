@@ -1102,6 +1102,11 @@ pub trait ParseConfigHost: Send + Sync {
     fn may_contain_mapped_declaration_outputs(&self) -> bool {
         true
     }
+
+    // tsrs-only: mappers every project has for the extensions its own mappers do not claim.
+    fn builtin_content_mappers(&self) -> &[Mapper] {
+        &[]
+    }
 }
 
 // Adapts a parse host for the module resolver while one `extends` or content-mapper lookup runs; it lives on that
@@ -2524,6 +2529,17 @@ fn parse_json_config_file_content_worker(
         }
     }
 
+    for mapper in host.builtin_content_mappers() {
+        let is_claimed = mapper
+            .definition
+            .extensions
+            .iter()
+            .any(|extension| content_mapper_extensions.contains(extension));
+        if !is_claimed {
+            content_mapper_extensions.extend(mapper.definition.extensions.iter().cloned());
+            content_mappers.push(mapper.clone());
+        }
+    }
     let content_mapper_extensions = tsrs_core::deduplicate(&content_mapper_extensions).into_owned();
     let content_mappers: Arc<[Mapper]> = content_mappers.into();
     let mapper_matcher = new_file_matcher(

@@ -141,6 +141,7 @@ impl Session {
         let init = tsrs_project::SessionInit {
             background_ctx: Context::background(),
             options: Arc::new(tsrs_project::SessionOptions {
+                builtin_content_mappers: None,
                 current_directory: options.cwd,
                 default_library_path: options.default_library_path,
                 typings_location: String::new(),
