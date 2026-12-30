@@ -1449,6 +1449,7 @@ impl Server {
             let lsp_exit = lsp_exit.clone();
             move || lsp_exit.call(None)
         }));
+        let mut shutdown = false;
         loop {
             let req = self.request_queue.get(&ctx)?;
 
@@ -1472,6 +1473,11 @@ impl Server {
             let result = self.handle_request_or_notification(&request_ctx, &req);
             drop(lease);
             match result {
+                // Preserve the exit handler's EOF for run(). Cancelling the dispatch
+                // context instead makes the next queue read report a failed session.
+                Err(err) if shutdown && req.method == lsproto::EXIT_INFO.method && err.is_eof() => {
+                    return Err(err);
+                }
                 Err(err) => {
                     self.handle_error(req.id.as_ref(), err, &lsp_exit);
                     self.remove_request(req.id.as_ref(), cancel.as_ref());
@@ -1492,6 +1498,9 @@ impl Server {
                     });
                 }
                 Ok(None) => {
+                    if req.method == lsproto::SHUTDOWN_INFO.method && req.id.is_some() {
+                        shutdown = true;
+                    }
                     self.remove_request(req.id.as_ref(), cancel.as_ref());
                 }
             }
