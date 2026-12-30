@@ -181,7 +181,8 @@ fn translate(
         "type __VLS_Module = typeof import({});\n\
          declare const __VLS_Class: {class}any;\n\
          abstract class Template extends __VLS_Class {{\n__VLS_template() {{\nlet __VLS_condition;\n",
-        quoted(&format!("./{module}"))
+        // NodeNext ESM requires the runtime extension even in a type query.
+        quoted(&format!("./{module}.js"))
     );
     writer.view(&nodes);
     writer.code.push("}\n}\nexport {};\n");

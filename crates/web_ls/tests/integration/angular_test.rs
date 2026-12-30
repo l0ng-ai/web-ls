@@ -137,6 +137,34 @@ fn names_connect_class_and_template() {
 }
 
 #[test]
+fn template_definitions_in_nodenext_modules() {
+    let external = "import { Component } from '@angular/core'\n@Component({ templateUrl: './user.component.html' })\nexport class UserComponent { username = 'Ada' }\n";
+    let template = "<p>{{ /*|*/username }}</p>";
+    let inline = external
+        .replace("templateUrl: './user.component.html'", &format!("template: '{template}'"));
+    for (source, html) in [(external, template), (inline.as_str(), "")] {
+        let project = Project::new(&[
+            ("package.json", r#"{"type":"module","dependencies":{"@angular/core":"^20.0.0"}}"#),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","strict":true}}"#,
+            ),
+            ("node_modules/@angular/core/index.d.ts", CORE),
+            (
+                "node_modules/@angular/core/package.json",
+                r#"{"name":"@angular/core","exports":{".":{"types":"./index.d.ts"}}}"#,
+            ),
+            ("user.component.ts", source),
+            ("user.component.html", html),
+        ]);
+        let response: lsproto::DefinitionResponse =
+            project.typed(Method::TEXT_DOCUMENT_DEFINITION, "");
+        assert_eq!(project.show(response.locations), ["user.component.ts:3:username"]);
+        project.close();
+    }
+}
+
+#[test]
 fn definition_and_completion() {
     let project = project(&[(TEMPLATE, "{{ user/*|*/s.length }}\n"), COMPONENT]);
     let response: lsproto::DefinitionResponse = project.typed(Method::TEXT_DOCUMENT_DEFINITION, "");
