@@ -55,6 +55,10 @@ impl LanguageService {
         )
     }
 
+    pub fn converters(&self) -> &Converters {
+        &self.converters
+    }
+
     // languageservice.go:45
     pub fn get_program(&self) -> &'static Program {
         self.program
@@ -81,7 +85,7 @@ impl LanguageService {
     }
 
     // languageservice.go:63
-    pub(crate) fn get_program_and_file(
+    pub fn get_program_and_file(
         &self,
         document_uri: &lsproto::DocumentUri,
     ) -> (&'static Program, P<SourceFile>) {
@@ -107,7 +111,7 @@ impl LanguageService {
     }
 
     // languageservice.go:81
-    pub(crate) fn read_file(&self, file_name: &str) -> Option<String> {
+    pub fn read_file(&self, file_name: &str) -> Option<String> {
         self.host.read_file(file_name)
     }
 

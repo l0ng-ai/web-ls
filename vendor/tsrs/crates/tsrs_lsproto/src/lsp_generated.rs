@@ -6850,7 +6850,7 @@ pub struct CodeActionParams {
     pub text_document: TextDocumentIdentifier,
 
     // The range for which the command was invoked.
-    range: Range,
+    pub range: Range,
 
     // Context carrying additional information.
     pub context: CodeActionContext,
@@ -8335,13 +8335,13 @@ impl Json for PrepareRenameParams {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExecuteCommandParams {
     // An optional token that a server can use to report work done progress.
-    work_done_token: Option<IntegerOrString>,
+    pub work_done_token: Option<IntegerOrString>,
 
     // The identifier of the actual command handler.
-    command: String,
+    pub command: String,
 
     // Arguments that the command should be invoked with.
-    arguments: Option<Vec<Value>>,
+    pub arguments: Option<Vec<Value>>,
 }
 
 impl Json for ExecuteCommandParams {
@@ -8431,15 +8431,15 @@ pub struct ApplyWorkspaceEditParams {
     // An optional label of the workspace edit. This label is
     // presented in the user interface for example on an undo
     // stack to undo the workspace edit.
-    label: Option<String>,
+    pub label: Option<String>,
 
     // The edits to apply.
-    edit: WorkspaceEdit,
+    pub edit: WorkspaceEdit,
 
     // Additional data about the edit.
     //
     // Since: 3.18.0
-    metadata: Option<WorkspaceEditMetadata>,
+    pub metadata: Option<WorkspaceEditMetadata>,
 }
 
 impl Json for ApplyWorkspaceEditParams {
@@ -13958,10 +13958,10 @@ impl Json for PrepareRenameDefaultBehavior {
 // The server capabilities of a ExecuteCommandRequest.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ExecuteCommandOptions {
-    work_done_progress: Option<bool>,
+    pub work_done_progress: Option<bool>,
 
     // The commands to be executed on the server
-    commands: Vec<String>,
+    pub commands: Vec<String>,
 }
 
 impl Json for ExecuteCommandOptions {

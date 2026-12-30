@@ -157,7 +157,7 @@ impl Converters {
     // through the file's span map and the fidelity of that mapping is returned. For normal files, the second
     // return value is FidelityExact.
     // converters.go:66
-    pub(crate) fn to_lsp_range(
+    pub fn to_lsp_range(
         &self,
         script: &dyn Script,
         text_range: TextRange,
@@ -289,7 +289,7 @@ impl Converters {
         clippy::wrong_self_convention,
         reason = "The method name and mutable receiver match the upstream Go operation."
     )]
-    pub(crate) fn from_lsp_range_for_source_file(
+    pub fn from_lsp_range_for_source_file(
         &self,
         file: P<SourceFile>,
         text_range: lsproto::Range,

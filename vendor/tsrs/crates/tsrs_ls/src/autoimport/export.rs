@@ -95,10 +95,10 @@ impl ExportSyntax {
 #[derive(Clone, Default, Debug)]
 pub struct Export {
     pub(crate) export_id: ExportID,
-    pub(crate) module_file_name: String,
+    pub module_file_name: String,
     pub(crate) unresolved_module_specifier: String,
     pub(crate) syntax: ExportSyntax,
-    pub(crate) flags: SymbolFlags,
+    pub flags: SymbolFlags,
     pub(crate) local_name: String,
     // through is the name of the module symbol's export that this export was found on,
     // either 'export=', InternalSymbolNameExportStar, or empty string.
@@ -106,14 +106,14 @@ pub struct Export {
 
     // Checker-set fields
     pub(crate) target: ExportID,
-    pub(crate) is_type_only: bool,
+    pub is_type_only: bool,
     pub(crate) script_element_kind: ScriptElementKind,
     pub(crate) script_element_kind_modifiers: ScriptElementKindModifier,
 
     // The file where the export was found.
-    pub(crate) path: Path,
+    pub path: Path,
 
-    pub(crate) package_name: String,
+    pub package_name: String,
 }
 
 impl std::ops::Deref for Export {
@@ -125,7 +125,7 @@ impl std::ops::Deref for Export {
 
 impl Export {
     // export.go:71
-    pub(crate) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         if !self.local_name.is_empty() {
             return &self.local_name;
         }
