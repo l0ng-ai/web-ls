@@ -1,3 +1,4 @@
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tsrs_lsproto::{self as lsproto, Error, RequestMessage};
@@ -14,6 +15,16 @@ fn exit_result(shutdown: bool) -> Result<(), Error> {
     let mut options = test_server_options("/p", &[]);
     options.extension = Some(web_ls::WebExtension::new());
     let (client, mut close) = new_lsp_client(options, Some(acknowledge_registrations()));
+    let exit_errors = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&exit_errors);
+    *client.on_server_notification.lock().unwrap() = Some(Box::new(move |req| {
+        if req.method == lsproto::WINDOW_LOG_MESSAGE_INFO.method {
+            let log = req.unmarshal_params::<lsproto::LogMessageParams>().unwrap();
+            if log.type_ == lsproto::MessageType::ERROR && log.message.contains("exit") {
+                captured.lock().unwrap().push(log.message);
+            }
+        }
+    }));
     let init = client.send_raw_request(
         lsproto::Method::INITIALIZE,
         r#"{"processId":null,"rootUri":"file:///p","capabilities":{}}"#,
@@ -38,5 +49,8 @@ fn exit_result(shutdown: bool) -> Result<(), Error> {
     assert!(server.is_finished(), "server did not exit");
     let result = server.join().unwrap();
     close.close().unwrap();
+    if shutdown {
+        assert_eq!(*exit_errors.lock().unwrap(), Vec::<String>::new());
+    }
     result
 }
