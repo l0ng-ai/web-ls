@@ -66,14 +66,16 @@ pub fn generate(file_name: &str, source: &str) -> Output {
     let first = if scripts.setup.is_some() { push_normal(&mut generator.code) } else { None };
     let component = generator.code.len();
     generator.code.push("function __VLS_template() {\n");
+    // At the start of a name the preceding expression segment also maps the cursor.
+    // Put the links to script bindings first so rename finds the identifier.
+    let links = generator.code.len();
+    generator.code.push(";\n");
     if let Some(template) = block("template") {
         generator.nodes(&template.children);
     }
     for style in blocks.iter().filter(|block| block.tag.text(source) == "style") {
         style_expressions(&mut generator, style);
     }
-    let links = generator.code.len();
-    generator.code.push(";\n");
     generator.code.push("return {} as {");
     for slot in &generator.slots {
         let name = quoted(&slot.name);

@@ -201,6 +201,24 @@ fn names_connect_script_and_template() {
 }
 
 #[test]
+fn rename_at_start_of_interpolation() {
+    for usage in ["{{ /*|*/count }}", "{{/*|*/count}}", "{{\n  /*|*/count\n}}"] {
+        let source = format!(
+            "<script setup lang=\"ts\">const count = 1;</script>\n<template>{usage}</template>\n"
+        );
+        let project = project(&[("App.vue", &source)]);
+        let prepared: lsproto::PrepareRenamePlaceholder =
+            project.typed(Method::TEXT_DOCUMENT_PREPARE_RENAME, "");
+        assert_eq!(prepared.placeholder, "count");
+        let edit: lsproto::WorkspaceEdit =
+            project.typed(Method::TEXT_DOCUMENT_RENAME, r#","newName":"total""#);
+        let expected = source.replace("/*|*/", "").replace("count", "total");
+        assert_eq!(project.apply(edit), [("App.vue".to_string(), expected)]);
+        project.close();
+    }
+}
+
+#[test]
 fn rename_keeps_kebab_case() {
     let files = [
         (
