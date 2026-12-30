@@ -126,7 +126,8 @@ pub fn declarations(file: P<SourceFile>) -> Option<Output> {
                 let _ = write!(
                     code.text,
                     ": true;\n{key}: {{ type: typeof import({}).{}; inputs: {{",
-                    quoted(&format!("./{module}")),
+                    // See `angular::translate`.
+                    quoted(&format!("./{module}.js")),
                     name.text()
                 );
                 push_members(&mut code, &members.inputs);

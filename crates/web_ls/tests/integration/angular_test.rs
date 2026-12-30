@@ -138,28 +138,38 @@ fn names_connect_class_and_template() {
 
 #[test]
 fn template_definitions_in_nodenext_modules() {
+    let core = format!(
+        "{CORE}export declare function Input(options?: any): (target: any, key: string) => void\n"
+    );
+    let child = "import { Component, Input } from '@angular/core'\n@Component({ selector: 'app-child', template: '' })\nexport class ChildComponent { @Input() size = 1 }\n";
     let external = "import { Component } from '@angular/core'\n@Component({ templateUrl: './user.component.html' })\nexport class UserComponent { username = 'Ada' }\n";
     let template = "<p>{{ /*|*/username }}</p>";
     let inline = external
         .replace("templateUrl: './user.component.html'", &format!("template: '{template}'"));
-    for (source, html) in [(external, template), (inline.as_str(), "")] {
+    let input = "<app-child [si/*|*/ze]=\"1\"></app-child>";
+    for (source, html, expected) in [
+        (external, template, "user.component.ts:3:username"),
+        (inline.as_str(), "", "user.component.ts:3:username"),
+        (external, input, "child.component.ts:3:size"),
+    ] {
         let project = Project::new(&[
             ("package.json", r#"{"type":"module","dependencies":{"@angular/core":"^20.0.0"}}"#),
             (
                 "tsconfig.json",
                 r#"{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","strict":true}}"#,
             ),
-            ("node_modules/@angular/core/index.d.ts", CORE),
+            ("node_modules/@angular/core/index.d.ts", &core),
             (
                 "node_modules/@angular/core/package.json",
                 r#"{"name":"@angular/core","exports":{".":{"types":"./index.d.ts"}}}"#,
             ),
+            ("child.component.ts", child),
             ("user.component.ts", source),
             ("user.component.html", html),
         ]);
         let response: lsproto::DefinitionResponse =
             project.typed(Method::TEXT_DOCUMENT_DEFINITION, "");
-        assert_eq!(project.show(response.locations), ["user.component.ts:3:username"]);
+        assert_eq!(project.show(response.locations), [expected]);
         project.close();
     }
 }
