@@ -6,6 +6,7 @@
 mod angular;
 mod angular_types;
 mod astro;
+pub mod binding;
 mod code;
 mod expression;
 mod scope;

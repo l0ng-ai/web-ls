@@ -28,6 +28,12 @@ export class UserListComponent {
   loose: any
   select(user: User) { return this.secret }
   track = (index: number, user: User) => user.id
+  take(first: number, second: string) {}
+  shorten(text: string) { return text }
+  fixed: readonly string[] = []
+  gaps: (string | null)[] = []
+  nulls: null[] = []
+  place: { x: number | null } = { x: 1 }
 }
 ";
 
@@ -84,7 +90,8 @@ fn template_types() {
         ("<ng-container *ngIf=\"user$ | async as u\">{{ u.id }}</ng-container>", vec![]),
         (
             "<input #box (input)=\"select($event)\" (keyup.enter)=\"count = box.value\">{{ box.nope }}",
-            vec!["2739 $event", "2322 count", "2339 nope"],
+            // Only `strictTemplates` gives `$event` a type.
+            vec!["2322 count", "2339 nope"],
         ),
         (
             "<app-x [a]=\"count.nope\" title=\"{{ count.no }}\" (done)=\"select($event.any)\" />",
@@ -370,6 +377,7 @@ fn inputs_outputs_and_pipes() {
             "<p [appMark]=\"count\" [id]=\"count\"></p><app-other [appMark]=\"count\" />",
             vec!["2345 count", "2345 count"],
         ),
+        ("<input (input)=\"select($event)\">", vec!["2739 $event"]),
         (
             "{{ 'a' | shout: 1 }}{{ count | shout }}{{ ('a' | shout).nope }}",
             vec!["2345 count", "2339 nope"],
@@ -389,6 +397,279 @@ fn inputs_outputs_and_pipes() {
     // Without `strictTemplates` the types of inputs do not matter, those of other expressions do.
     let source = "/*|*/<app-card [title]=\"count\" [size]=\"nope\" />\n";
     assert_eq!(errors(declared(source, CLASS, CARD, CONFIG)), ["2339 nope"]);
+}
+
+/// Types as the Angular compiler writes them. `ui-old` has the format of its versions before 16.
+const UI_PACKAGE: &str = "import * as i0 from '@angular/core'
+declare class Panel {
+  title: string
+  get open(): boolean
+  set open(value: boolean)
+  static ngAcceptInputType_open: boolean | ''
+  get size(): number
+  set size(value: number | string)
+  protected class: string
+  names: string[]
+  spot: { x: number; size?: number }
+  width: i0.InputSignal<number>
+  page: i0.ModelSignal<number>
+  picked: i0.EventEmitter<{ id: number }>
+  static ɵcmp: i0.ɵɵComponentDeclaration<Panel, \"ui-panel\", [\"uiPanel\"], { \"title\": { \"alias\": \"title\"; \"required\": false; }; \"names\": { \"alias\": \"names\"; \"required\": false; }; \"spot\": { \"alias\": \"spot\"; \"required\": false; }; \"open\": { \"alias\": \"open\"; \"required\": false; }; \"size\": { \"alias\": \"size\"; \"required\": false; }; \"width\": { \"alias\": \"uiWidth\"; \"required\": true; \"isSignal\": true; }; \"page\": { \"alias\": \"page\"; \"required\": false; \"isSignal\": true; }; }, { \"picked\": \"picked\"; \"page\": \"pageChange\"; }, never, [\"*\"], true, never>
+}
+declare class Rows<T, K extends string> {
+  rows: T[]
+  by: (row: T) => K
+  label: string
+  static ɵcmp: i0.ɵɵComponentDeclaration<Rows<any, any>, \"ui-old\", never, { \"rows\": \"rows\"; \"by\": \"by\"; \"label\": \"label\"; }, {}, never, never, false>
+}
+export declare class Tip {
+  uiTip: string
+  translate: string
+  delay: number
+  shown: i0.EventEmitter<boolean>
+  static ɵdir: i0.ɵɵDirectiveDeclaration<Tip, \"[uiTip], [ui-tip], [translate]\", never, { \"uiTip\": { \"alias\": \"uiTip\"; \"required\": false; }; \"translate\": { \"alias\": \"translate\"; \"required\": false; }; \"delay\": { \"alias\": \"uiTipDelay\"; \"required\": false; }; }, { \"shown\": \"uiTipShown\"; }, never, never, true, never>
+}
+declare class Hidden {
+  title: string
+  static ɵcmp: i0.ɵɵComponentDeclaration<Hidden, \"ui-hidden\", never, { \"title\": \"title\"; }, {}, never, never, true, never>
+}
+export { Panel as P, Rows }
+";
+
+fn packaged(template: &str, config: &str) -> Project {
+    package(UI_PACKAGE, template, config)
+}
+
+fn package(types: &str, template: &str, config: &str) -> Project {
+    let component = format!("import 'ui'\n{CLASS}");
+    Project::new(&[
+        ("node_modules/@angular/core/index.d.ts", DECLARATIONS),
+        ("node_modules/@angular/common/index.d.ts", COMMON),
+        ("node_modules/ui/index.d.ts", types),
+        ("tsconfig.json", config),
+        (TEMPLATE, template),
+        (COMPONENT.0, &component),
+        ("card.ts", CARD),
+    ])
+}
+
+#[test]
+fn components_of_packages() {
+    let strict =
+        CONFIG.replacen('{', "{\"angularCompilerOptions\": { \"strictTemplates\": true }, ", 1);
+    for (template, expected) in [
+        (
+            "<ui-panel [title]=\"count\" [uiWidth]=\"'a'\" [open]=\"1\" (picked)=\"$event.id; $event.nope\" />",
+            vec!["2345 count", "2345 'a'", "2345 1", "2339 nope"],
+        ),
+        // The setter takes more than the getter returns, which its type does not say.
+        ("<ui-panel [title]=\"hidden\" [uiWidth]=\"1\" [open]=\"''\" [size]=\"'1'\" />", vec![]),
+        ("<ui-panel [nope]=\"1\" (gone)=\"$event.a\" [class]=\"hidden\" />", vec![]),
+        (
+            "<ui-panel [(page)]=\"count\" (pageChange)=\"$event.nope\" /><ui-panel [(page)]=\"created\" />",
+            vec!["2339 nope", "2345 created"],
+        ),
+        (
+            "<ui-old [rows]=\"users\" [by]=\"find\" [label]=\"count\" /><ui-old [rows]=\"count\" />",
+            vec!["2345 count", "2345 count"],
+        ),
+        // A directive has inputs of other names than its selector, and so does the element it is on.
+        (
+            "<p ui-tip [uiTipDelay]=\"'a'\" (uiTipShown)=\"$event.nope\" [id]=\"count\" (click)=\"$event.no\"></p>",
+            vec!["2345 'a'", "2339 nope", "2339 no"],
+        ),
+        (
+            "<app-card [title]=\"count\" [uiTip]=\"count\" [uiTipDelay]=\"1\" />",
+            vec!["2345 count", "2345 count"],
+        ),
+        (
+            "<p [uiTipDelay]=\"'a'\"></p><ui-hidden [title]=\"count\" /><p [translate]=\"count\"></p>",
+            vec![],
+        ),
+    ] {
+        let mut found = errors(packaged(&format!("/*|*/{template}\n"), &strict));
+        let mut expected = expected;
+        found.sort();
+        expected.sort_unstable();
+        assert_eq!(found, expected, "{template}");
+    }
+    // Without `strictTemplates` neither inputs nor `$event` have types.
+    for (handler, expected) in [
+        ("select($event); $event.nope; count = $event.id.nope", vec![]),
+        ("missing($event)", vec!["2339 missing"]),
+        ("find($event)", vec!["2554 $event"]),
+        ("$event.id.toFixed(1, 2, 3); $event.id()", vec![]),
+        ("take($event.id, 123); count = $event", vec!["2345 123"]),
+        ("take(1, $event); count = 'a'", vec!["2322 count"]),
+        ("count = $event ? 'a' : 'b'; count = $event || 'a'", vec!["2322 count"]),
+        ("$event.id.toFixed(hidden); select({ id: $event.id, name: $event.id })", vec![]),
+        ("select({ id: 'a', name: $event.nope })", vec!["2322 id"]),
+        ("select({ id: $event.id })", vec!["2741 { id: $event.id }"]),
+        ("count === $event; map[$event]; take($event.a.b(), 'a')", vec![]),
+    ] {
+        let source = format!("/*|*/<ui-panel [title]=\"count\" (picked)=\"{handler}\" />\n");
+        assert_eq!(errors(packaged(&source, CONFIG)), expected, "{handler}");
+    }
+}
+
+const UNUSUAL: &str = "import * as i0 from '@angular/core'
+declare const key: 'v'
+export declare class Tip {
+  title: number
+  clicked: i0.EventEmitter<string>
+  static ɵdir: i0.ɵɵDirectiveDeclaration<Tip, \"[title]\", never, { \"title\": \"title\"; }, { \"clicked\": \"click\"; }, never, never, true, never>
+}
+export declare class Hot {
+  title: number
+  up: i0.EventEmitter<number>
+  pressed: i0.EventEmitter<number>
+  static ɵdir: i0.ɵɵDirectiveDeclaration<Hot, \"[hot]\", never, { \"title\": \"title\"; }, { \"up\": \"keyup\"; \"pressed\": \"click\"; }, never, never, true, never>
+}
+export declare class Grid<T> {
+  row: T
+  label: string
+  chosen: i0.EventEmitter<keyof T>
+  static ɵcmp: i0.ɵɵComponentDeclaration<Grid<any>, \"ui-grid\", never, { \"row\": \"row\"; \"label\": \"label\"; }, { \"chosen\": \"chosen\"; }, never, never, true, never>
+}
+export default class Box {
+  v: string
+  name: string
+  source: i0.InputSignal<number>
+  get 'size'(): number
+  set 'size'(value: number | string)
+  static ɵcmp: i0.ɵɵComponentDeclaration<Box, \"ui-box\", never, { [key]: \"v\"; \"name\": \"name\"; \"size\": \"size\"; \"source\": { \"alias\": \"source\"; \"required\": false; \"isSignal\": false; }; }, {}, never, never, true, never>
+}
+";
+
+#[test]
+fn unusual_packages() {
+    let strict =
+        CONFIG.replacen('{', "{\"angularCompilerOptions\": { \"strictTemplates\": true }, ", 1);
+    for (template, expected) in [
+        // Every element has a title and clicks, with or without the directive.
+        ("<p [title]=\"'a'\" (click)=\"$event.preventDefault()\"></p>", vec![]),
+        (
+            "<p hot (keyup.enter)=\"$event.preventDefault()\" (click)=\"$event.preventDefault()\"></p>",
+            vec![],
+        ),
+        ("<app-card hot [title]=\"1\" />", vec!["2345 1"]),
+        (
+            "<ui-grid [row]=\"count\" [label]=\"count\" (chosen)=\"take(1, $event)\" />",
+            vec!["2345 count"],
+        ),
+        ("<ui-box [size]=\"'auto'\" [source]=\"hidden\" [name]=\"count\" />", vec!["2345 count"]),
+    ] {
+        let project = package(UNUSUAL, &format!("/*|*/{template}\n"), &strict);
+        assert_eq!(errors(project), expected, "{template}");
+    }
+}
+
+#[test]
+fn strictness_of_templates() {
+    let template = "/*|*/<ui-panel [title]=\"count\" (picked)=\"$event.nope\" />\n";
+    let events =
+        "/*|*/<ui-panel (picked)=\"$event.nope\" /><p uiTip=\"\" (click)=\"$event.no\"></p>\n";
+    let inner = "/*|*/<ui-panel [title]=\"shorten(42)\" [names]=\"fixed\" />\n";
+    let touch = "/*|*/<p (touchstart)=\"$event.no\"></p>\n";
+    let transition = "/*|*/<p (transitionrun)=\"$event.no\"></p>\n";
+    let nested = "/*|*/<ui-panel [names]=\"gaps\" [spot]=\"place\" />\n";
+    let piped = "/*|*/<ui-panel [names]=\"count ? (hidden | shout:1) : []\" />\n";
+    let nulls = "/*|*/<ui-panel [names]=\"nulls\" />\n";
+    let argument = "/*|*/<ui-panel [title]=\"shorten(count | shout:1)\" [names]=\"count || 2 | shout:'b'\" />\n";
+    let part = "/*|*/<ui-panel [spot]=\"{ x: null }\" />\n";
+    let typo = "/*|*/<ui-panel [spot]=\"{ x: 1, sizes: 1 }\" />\n";
+    let nullable = "/*|*/<ui-panel [title]=\"count ? null : ''\" />\n";
+    let text = "/*|*/<ui-panel title=\"\\d\" uiWidth=\"\\d\" />\n";
+    for (template, options, expected) in [
+        (template, "\"strictTemplates\": true, \"strictInputTypes\": false", vec!["2339 nope"]),
+        (
+            template,
+            "\"strictTemplates\": true, \"strictOutputEventTypes\": false",
+            vec!["2345 count"],
+        ),
+        (template, "\"strictInputTypes\": true", vec!["2345 count"]),
+        (events, "\"strictTemplates\": true, \"strictOutputEventTypes\": false", vec!["2339 no"]),
+        (events, "\"strictTemplates\": true, \"strictDomEventTypes\": false", vec!["2339 nope"]),
+        (touch, "\"strictTemplates\": true, \"strictOutputEventTypes\": false", vec!["2339 no"]),
+        (
+            transition,
+            "\"strictTemplates\": true, \"strictOutputEventTypes\": false",
+            vec!["2339 no"],
+        ),
+        (transition, "\"strictTemplates\": true, \"strictDomEventTypes\": false", vec![]),
+        (
+            nested,
+            "\"strictTemplates\": true, \"strictNullInputTypes\": false",
+            vec!["2345 gaps", "2345 place"],
+        ),
+        (nulls, "\"strictTemplates\": true, \"strictNullInputTypes\": false", vec!["2345 nulls"]),
+        (piped, "\"strictTemplates\": false", vec![]),
+        (
+            piped,
+            "\"strictTemplates\": true, \"strictNullInputTypes\": false",
+            vec!["2345 count ? (hidden | shout:1) : []"],
+        ),
+        (part, "\"strictTemplates\": true, \"strictNullInputTypes\": false", vec!["2322 x"]),
+        (argument, "\"strictTemplates\": false", vec![]),
+        (
+            argument,
+            "\"strictTemplates\": true, \"strictInputTypes\": false",
+            vec!["2345 count", "2345 count || 2"],
+        ),
+        (part, "\"strictTemplates\": true, \"strictInputTypes\": false", vec![]),
+        (typo, "\"strictTemplates\": true", vec!["2561 sizes"]),
+        (typo, "\"strictTemplates\": true, \"strictInputTypes\": false", vec![]),
+        (inner, "\"strictTemplates\": true", vec!["2345 42", "4104 fixed"]),
+        (inner, "\"strictTemplates\": true, \"strictInputTypes\": false", vec!["2345 42"]),
+        (text, "\"strictTemplates\": true", vec!["2345 \\d"]),
+        (text, "\"strictTemplates\": true, \"strictAttributeTypes\": false", vec![]),
+        (text, "\"strictTemplates\": true, \"strictInputTypes\": false", vec![]),
+        (nullable, "\"strictTemplates\": true", vec!["2345 count ? null : ''"]),
+        (nullable, "\"strictTemplates\": true, \"strictNullInputTypes\": false", vec![]),
+    ] {
+        let config =
+            CONFIG.replacen('{', &format!("{{\"angularCompilerOptions\": {{ {options} }}, "), 1);
+        assert_eq!(errors(packaged(template, &config)), expected, "{template} {options}");
+    }
+}
+
+#[test]
+fn strictness_by_version() {
+    let component = format!("import 'ui'\n{CLASS}");
+    for (version, config, expected) in [
+        ("21.2.0", CONFIG, vec![]),
+        ("22.0.0", CONFIG, vec!["2345 count"]),
+        (
+            "22.0.0",
+            "{\"angularCompilerOptions\": { \"strictTemplates\": false }, \"compilerOptions\": { \"strict\": true } }",
+            vec![],
+        ),
+    ] {
+        let package = format!("{{ \"name\": \"@angular/core\", \"version\": \"{version}\" }}");
+        let project = Project::new(&[
+            ("node_modules/@angular/core/index.d.ts", DECLARATIONS),
+            ("node_modules/@angular/core/package.json", &package),
+            ("node_modules/ui/index.d.ts", UI_PACKAGE),
+            ("tsconfig.json", config),
+            (TEMPLATE, "/*|*/<ui-panel [title]=\"count\" />\n"),
+            (COMPONENT.0, &component),
+        ]);
+        assert_eq!(errors(project), expected, "{version} {config}");
+    }
+}
+
+#[test]
+fn names_of_packages() {
+    for (template, expected) in [
+        ("<ui-/*|*/panel />", "node_modules/ui/index.d.ts:2:Panel"),
+        ("<ui-panel [ti/*|*/tle]=\"''\" />", "node_modules/ui/index.d.ts:3:title"),
+    ] {
+        let project = packaged(template, CONFIG);
+        let response: lsproto::DefinitionResponse =
+            project.typed(Method::TEXT_DOCUMENT_DEFINITION, "");
+        assert_eq!(project.show(response.locations), [expected], "{template}");
+        project.close();
+    }
 }
 
 #[test]
