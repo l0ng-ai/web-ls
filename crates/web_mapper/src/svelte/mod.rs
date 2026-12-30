@@ -264,12 +264,67 @@ impl<'a> Script<'a> {
                 self.has_runes = true;
                 if let Some(kind) = declaration.type_node() {
                     self.move_type(kind);
+                } else if let Some(props) = self.untyped_props(statement, name) {
+                    let (_, end) = self.range(name);
+                    self.edits.push(Edit {
+                        start: end,
+                        end,
+                        pieces: vec![Piece::Text(": __VLS_Props".to_string())],
+                    });
+                    self.props = Some(props);
                 }
             }
         }
         if is_exported {
             self.remove_export(statement);
         }
+    }
+
+    /// The generated module is TypeScript, so @type comments on JavaScript props would be ignored.
+    fn untyped_props(&self, statement: P<SyntaxNode>, name: P<SyntaxNode>) -> Option<String> {
+        for doc in statement.jsdoc(Some(self.file.get())) {
+            if let Some(tags) = doc.as_jsdoc().tags
+                && let Some(tag) =
+                    tags.nodes().iter().find(|tag| tag.kind() == SyntaxKind::JSDocTypeTag)
+            {
+                let ty = tag.as_jsdoc_type_tag().type_expression.as_jsdoc_type_expression().type_;
+                let text = self.text(ty);
+                if !text.is_empty() {
+                    return Some(
+                        text.lines()
+                            .map(|line| {
+                                let line = line.trim_start();
+                                line.strip_prefix('*').unwrap_or(line)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                }
+            }
+        }
+        if name.kind() != SyntaxKind::ObjectBindingPattern {
+            return None;
+        }
+        let mut fields = String::new();
+        for binding in name.elements() {
+            let Some(key) = binding.property_name().or_else(|| binding.name()) else {
+                continue;
+            };
+            if key.kind() != SyntaxKind::Identifier {
+                continue;
+            }
+            let Some(value) = binding.initializer() else {
+                continue;
+            };
+            let ty = match value.kind() {
+                SyntaxKind::StringLiteral | SyntaxKind::NoSubstitutionTemplateLiteral => "string",
+                SyntaxKind::NumericLiteral => "number",
+                SyntaxKind::TrueKeyword | SyntaxKind::FalseKeyword => "boolean",
+                _ => continue,
+            };
+            let _ = write!(fields, "{}?: {ty}; ", key.text());
+        }
+        (!fields.is_empty()).then(|| format!("{{ {fields}[key: string]: any }}"))
     }
 
     /// Declares the type of the properties where the component's type can use it.

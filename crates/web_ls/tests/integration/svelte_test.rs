@@ -130,6 +130,31 @@ fn rename_expands_shorthand_attributes() {
 }
 
 #[test]
+fn javascript_props() {
+    for (script, property, expected) in [
+        ("/** @type {{ pages: number }} */\nconst { pages } = $props()", "pages", "toFixed"),
+        (
+            "/** @type {{\n * pages: number\n * }} */\nconst { pages = 1 } = $props()",
+            "pages",
+            "toFixed",
+        ),
+        ("const { pages = 10 } = $props()", "pages", "toFixed"),
+        ("let { label: text = 'a', ...rest } = $props()", "text", "toUpperCase"),
+        ("let { active = false } = $props()", "active", "valueOf"),
+    ] {
+        let source = format!("<script>\n{script}\n</script>\n<p>{{{property}./*|*/}}</p>");
+        let project = project(&[("Page.svelte", &source)]);
+        let response: lsproto::CompletionResponse =
+            project.typed(Method::TEXT_DOCUMENT_COMPLETION, "");
+        project.close();
+        assert!(
+            response.list.is_some_and(|list| list.items.iter().any(|item| item.label == expected)),
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn go_to_definition() {
     for (markup, expected) in [
         ("{cou/*|*/nt}", "App.svelte:6:count"),
