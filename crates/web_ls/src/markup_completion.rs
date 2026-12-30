@@ -31,6 +31,11 @@ struct Request<'a> {
     project: Option<&'a Project<'a>>,
 }
 
+/// Whether an expression in braces, `{name}` or `{{ name }}`, is open at the end of a part of an attribute's value.
+fn is_in_expression(before: &str) -> bool {
+    before.rfind('{') > before.rfind('}')
+}
+
 /// `onUpdateValue` -> `update-value`
 fn kebab(name: &str) -> String {
     let mut result = String::with_capacity(name.len() + 4);
@@ -777,6 +782,7 @@ impl Workspace {
                 .name
                 .text(text)
                 .eq_ignore_ascii_case("style")
+            && !is_in_expression(&text[value.start as usize..offset as usize])
         {
             let source = value.text(text);
             if is_space && !source[..(offset - value.start) as usize].trim_end().ends_with(':') {

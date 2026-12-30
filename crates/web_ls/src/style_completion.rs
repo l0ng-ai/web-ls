@@ -300,6 +300,7 @@ impl Request<'_> {
         items
     }
 
+    /// `inline`: the source is a `style` attribute, which has declarations only.
     fn complete(&self, inline: bool) -> Items {
         let source = self.style.source;
         let dialect = self.style.dialect;
@@ -331,7 +332,7 @@ impl Request<'_> {
             self.add_names(&mut items, NameKind::Variable, CompletionItemKind::VARIABLE);
             return items;
         }
-        if sigil == Some('@') {
+        if sigil == Some('@') && !inline {
             return self.at_rules();
         }
         if let Some(rule) = ["@media", "@container", "@supports"]
@@ -358,7 +359,8 @@ impl Request<'_> {
         let block = self.style.sheet.block_at(self.position);
         let in_block = inline || block.is_some_and(|node| takes_declarations(self.style, node));
         // `a:hover` in a block starts a rule, though `a` could be a property.
-        let is_nested_selector = data::css().property(property).is_none()
+        let is_nested_selector = !inline
+            && data::css().property(property).is_none()
             && (data::html().tag(property).is_some()
                 || property.contains(['.', '#', '&', ' ', '>']));
         let is_declaration = is_value
@@ -369,6 +371,13 @@ impl Request<'_> {
                 || property.starts_with(['$', '@']) && property[1..].chars().all(is_word));
         if is_declaration {
             return self.declaration(property);
+        }
+        if inline {
+            let mut items = self.items();
+            if statement.is_empty() {
+                self.properties(&mut items);
+            }
+            return items;
         }
         match sigil {
             Some('.') => return self.selectors(NameKind::Class),
@@ -392,10 +401,10 @@ impl Request<'_> {
         if in_block && statement.is_empty() {
             self.properties(&mut items);
             // Rules can be in rules. The names of properties are the likely ones.
-            if !inline && !self.word().starts_with('-') {
+            if !self.word().starts_with('-') {
                 Self::elements(&mut items, 300);
             }
-        } else if !inline && !self.word().starts_with('-') {
+        } else if !self.word().starts_with('-') {
             Self::elements(&mut items, 0);
         }
         items
