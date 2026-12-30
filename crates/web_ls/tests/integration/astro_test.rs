@@ -67,6 +67,15 @@ fn rename_expands_shorthand_attributes() {
 }
 
 #[test]
+fn local_props_without_astro_types() {
+    let source = "---\ninterface Props { title: string }\n---\n<h1>{Astro.props.ti/*|*/}</h1>";
+    let project = Project::new(&[("tsconfig.json", CONFIG), ("Post.astro", source)]);
+    let response: lsproto::CompletionResponse = project.typed(Method::TEXT_DOCUMENT_COMPLETION, "");
+    project.close();
+    assert!(response.list.is_some_and(|list| list.items.iter().any(|item| item.label == "title")));
+}
+
+#[test]
 fn go_to_definition() {
     for (template, expected) in [
         ("<Ca/*|*/rd title=\"a\" />", "Card.astro:1:"),
