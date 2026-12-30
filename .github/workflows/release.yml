@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     name: Build ${{ matrix.platform }}
@@ -52,7 +56,8 @@ jobs:
             asset="web-ls-$PLATFORM.zip"
             mkdir bin
             cp "$binary" bin/web-ls.exe
-            powershell.exe -NoProfile -Command "Compress-Archive -LiteralPath bin -DestinationPath 'dist/$asset' -ErrorAction Stop"
+            # Not powershell.exe: its Compress-Archive writes backslashes in the names of entries.
+            pwsh -NoProfile -Command "Compress-Archive -LiteralPath bin -DestinationPath 'dist/$asset' -ErrorAction Stop"
           else
             asset="web-ls-$PLATFORM.gz"
             gzip -9cn "$binary" > "dist/$asset"
@@ -77,6 +82,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      # The license and notices have to come with the binaries.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: licenses
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: web-ls-*
@@ -94,4 +104,5 @@ jobs:
           done
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${flags[@]}" web-ls-*
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${flags[@]}" \
+            web-ls-* ../LICENSE ../NOTICE ../licenses/*
