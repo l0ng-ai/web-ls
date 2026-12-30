@@ -226,14 +226,24 @@ impl View {
         for_jsx: bool,
         is_type_only_location: bool,
     ) -> Vec<FixAndExport> {
+        let results = self.search(prefix, QueryKind::WordPrefix);
+        self.get_fixes_of(results, Some(position), for_jsx, is_type_only_location)
+    }
+
+    // The part of `get_completions` after the search.
+    pub(crate) fn get_fixes_of(
+        &self,
+        results: Vec<Arc<Export>>,
+        position: Option<lsproto::Position>,
+        for_jsx: bool,
+        is_type_only_location: bool,
+    ) -> Vec<FixAndExport> {
         #[derive(Clone, PartialEq, Eq, Hash)]
         struct ExportGroupKey {
             target: ExportID,
             name: String,
             ambient_module_or_package_name: String,
         }
-
-        let results = self.search(prefix, QueryKind::WordPrefix);
 
         // Go map (random iteration order); groups are kept in first-seen order.
         let mut grouped: indexmap::IndexMap<
@@ -305,7 +315,7 @@ impl View {
         for exps in grouped.values() {
             let mut fixes_for_group: Vec<FixAndExport> = Vec::with_capacity(exps.len());
             fixes_for_group.extend(exps.iter().flat_map(|e| {
-                self.get_fixes(e, for_jsx, is_type_only_location, Some(position))
+                self.get_fixes(e, for_jsx, is_type_only_location, position)
                     .into_iter()
                     .map(move |fix| FixAndExport { fix, export: Arc::clone(e) })
             }));

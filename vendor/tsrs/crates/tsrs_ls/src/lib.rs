@@ -29,6 +29,7 @@ pub mod host;
 mod hover;
 mod hovericon;
 mod import_tracker;
+pub mod importable;
 mod inlay_hints;
 mod jsdoc;
 mod jsdoc_snippet;
