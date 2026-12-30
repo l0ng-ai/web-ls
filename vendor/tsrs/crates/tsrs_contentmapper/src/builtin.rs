@@ -5,17 +5,25 @@
 use std::fmt;
 use std::sync::Arc;
 
-use tsrs_core::Locale;
+use tsrs_ast::SourceFile;
+use tsrs_core::{Locale, P};
 use tsrs_tsoptions::Mapper;
 
 use crate::{
-    Error, Host, OptionDiagnostic, Project, ProjectSpec, Request, Timings, TransformResultFiles,
+    Error, Host, MappedResult, OptionDiagnostic, Project, ProjectSpec, Request, Timings,
+    TransformResultFiles,
 };
 
 #[derive(Clone)]
 pub struct BuiltinContentMappers {
     pub mappers: Vec<Mapper>,
     pub host: Arc<dyn Host>,
+    /// Finds code in another language inside an ordinary source file, such as a template in a string, and translates
+    /// it to files that are checked along with that file. The file itself stays as it is.
+    pub embedded: Option<fn(P<SourceFile>) -> Vec<MappedResult>>,
+    /// Names the files an ordinary source file refers to without importing them, such as a template. Those with a
+    /// `referenced_only` mapper join its program if they exist.
+    pub referenced: Option<fn(P<SourceFile>) -> Vec<String>>,
 }
 
 impl fmt::Debug for BuiltinContentMappers {

@@ -823,10 +823,15 @@ impl Program {
     ) -> (Option<&'static Program>, Option<P<SourceFile>>, bool) {
         let old_file = self.files_by_path[changed_file_path];
         let new_file;
-        let mut old_supplemental_files: &[P<SourceFile>] = &[];
+        let old_supplemental_files: &[P<SourceFile>];
         let mut new_supplemental_files: Vec<P<SourceFile>> = Vec::new();
         if old_file.content_mapper().is_empty() {
             new_file = new_host.get_source_file(old_file.parse_options().clone());
+            // tsrs-only: files translated from a part of this one (tsrs_contentmapper builtin.rs).
+            old_supplemental_files = old_file.supplemental_source_files();
+            if let Some(new_file) = new_file {
+                new_supplemental_files = new_file.supplemental_source_files().to_vec();
+            }
         } else {
             // Content-mapped files are produced by running an external transform, which a plain reparse can't
             // reproduce. Re-run the transform through the host; any failure (or a missing file) falls back to

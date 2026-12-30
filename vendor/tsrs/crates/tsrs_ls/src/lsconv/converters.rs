@@ -430,6 +430,18 @@ impl Converters {
         position: lsproto::Position,
         feature: Feature,
     ) -> Vec<MappedPosition<P<SourceFile>>> {
+        // tsrs-only: in an ordinary file with code in one of its strings (tsrs_contentmapper builtin.rs), a position in
+        // that code is not one in the string.
+        if file.content_mapper().is_empty() && !file.supplemental_source_files().is_empty() {
+            let embedded = self.lsp_position_to_virtual_for_scripts(
+                file.supplemental_source_files(),
+                position,
+                feature,
+            );
+            if !embedded.is_empty() {
+                return embedded;
+            }
+        }
         let files = source_file_projections(file);
         self.lsp_position_to_virtual_for_scripts(&files, position, feature)
     }

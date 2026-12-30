@@ -150,6 +150,7 @@ impl SnapshotHost {
                 .builtin_content_mappers
                 .iter()
                 .flat_map(|builtin| &builtin.mappers)
+                .filter(|mapper| !mapper.definition.referenced_only)
                 .flat_map(|mapper| mapper.definition.extensions.iter().cloned())
                 .collect(),
             content_mapper_watch_state: OnceLock::new(),
@@ -654,7 +655,9 @@ impl Snapshot {
             for mapper in store.options.builtin_content_mappers.iter().flat_map(|b| &b.mappers) {
                 let extensions = &mapper.definition.extensions;
                 if !extensions.iter().any(|e| inferred_content_mapper_extensions.contains(e)) {
-                    inferred_content_mapper_extensions.extend(extensions.iter().cloned());
+                    if !mapper.definition.referenced_only {
+                        inferred_content_mapper_extensions.extend(extensions.iter().cloned());
+                    }
                     inferred_content_mappers.push(mapper.clone());
                 }
             }

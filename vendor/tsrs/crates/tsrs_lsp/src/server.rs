@@ -3673,6 +3673,7 @@ pub fn parse_content_mapper_contributions(
         let output_extensions_present = manifest.output_extensions.is_some();
         let mut mapper = tsrs_tsoptions::Mapper {
             definition: tsrs_tsoptions::Definition {
+                referenced_only: false,
                 package: identity.clone(),
                 extensions: valid_extensions,
                 include: None,

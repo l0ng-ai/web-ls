@@ -432,6 +432,7 @@ impl ParsedCommandLine {
         let extensions: Vec<String> = self
             .content_mappers()
             .iter()
+            .filter(|m| !m.definition.referenced_only)
             .flat_map(|m| m.definition.extensions.iter().cloned())
             .collect();
         tsrs_core::deduplicate(&extensions).into_owned()

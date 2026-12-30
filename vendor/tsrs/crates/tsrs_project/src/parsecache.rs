@@ -204,6 +204,14 @@ impl ParseCacheJournal {
 // owns the region until its final Deref, and every program that contains the file owns it too (`programOwner`), so
 // it is freed once neither the cache nor any live program refers to the file, as Go's GC would.
 pub fn new_parse_cache(options: RefCountCacheOptions) -> ParseCache {
+    new_parse_cache_with(options, None)
+}
+
+/// A parse cache whose files get the code that `embedded` finds in them (`BuiltinContentMappers`).
+pub(crate) fn new_parse_cache_with(
+    options: RefCountCacheOptions,
+    embedded: Option<fn(P<SourceFile>) -> Vec<tsrs_contentmapper::MappedResult>>,
+) -> ParseCache {
     let regions: Arc<Mutex<FxHashMap<usize, Region>>> = Arc::default();
     let parse_regions = Arc::clone(&regions);
     let mut cache =
@@ -219,12 +227,25 @@ pub fn new_parse_cache(options: RefCountCacheOptions) -> ParseCache {
                 );
                 file.hash.set(fh.hash());
                 tsrs_binder::bind_source_file(file);
+                if let Some(embedded) = embedded {
+                    let options = &key.source_file_parse_options;
+                    tsrs_contentmapper::attach_embedded(file, options, embedded(file));
+                    for &part in file.supplemental_source_files() {
+                        part.hash.set(fh.hash());
+                        tsrs_binder::bind_source_file(part);
+                    }
+                }
                 file
             };
             region.trim();
-            let text_index = file.text_index.get();
+            let texts: Vec<_> = std::iter::once(&file)
+                .chain(file.supplemental_source_files())
+                .map(|file| file.text_index.get())
+                .collect();
             region.on_free(Box::new(move || {
-                tsrs_ast::unregister_source_text(text_index);
+                for text_index in texts {
+                    tsrs_ast::unregister_source_text(text_index);
+                }
             }));
             parse_regions.lock().unwrap().insert(file.addr(), region);
             file

@@ -264,6 +264,12 @@ impl CompilerHost for CompilerHostImpl {
             .clone()
     }
 
+    // tsrs-only (tsrs_contentmapper builtin.rs).
+    fn referenced_files(&self, file: P<SourceFile>) -> Vec<String> {
+        let builtin = self.session_options.builtin_content_mappers.as_ref();
+        builtin.and_then(|own| own.referenced).map_or_else(Vec::new, |referenced| referenced(file))
+    }
+
     // compilerhost.go:172
     fn trace(&self, msg: &'static Message, args: &[&dyn Display]) {
         self.logger.read().unwrap().log(&msg.localize(args));

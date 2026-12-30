@@ -36,6 +36,9 @@ pub struct Definition {
     pub output_extensions_present: bool,
     // json.Value: the raw JSON text, empty when absent.
     pub options: String,
+    /// tsrs-only: files with these extensions enter a program only through a file that refers to them; the mapper
+    /// takes no part in finding a project's files or in resolving imports.
+    pub referenced_only: bool,
 }
 
 // Manifest is the content-mapper information read from a package's package.json: its name and version

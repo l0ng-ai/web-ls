@@ -16,7 +16,7 @@ use crate::logging::Logger;
 use crate::overlayfs::{FsRef, ToPath, new_cached_file_handle, new_overlay_fs};
 use crate::parsecache::{
     ContentMappedParseCache, ParseCache, ParseCacheKey, new_content_mapped_parse_cache,
-    new_parse_cache, new_parse_cache_key,
+    new_parse_cache_key, new_parse_cache_with,
 };
 use crate::programcounter::ProgramCounter;
 use crate::refcountcache::RefCountCacheOptions;
@@ -107,10 +107,10 @@ pub fn new_snapshot_host(init: &SessionInit) -> Arc<SnapshotHost> {
     let to_path: ToPath = Arc::new(move |file_name: &str| {
         tspath::to_path(file_name, &current_directory, use_case_sensitive_file_names)
     });
-    let parse_cache = init
-        .parse_cache
-        .clone()
-        .unwrap_or_else(|| Arc::new(new_parse_cache(RefCountCacheOptions::default())));
+    let embedded = init.options.builtin_content_mappers.as_ref().and_then(|own| own.embedded);
+    let parse_cache = init.parse_cache.clone().unwrap_or_else(|| {
+        Arc::new(new_parse_cache_with(RefCountCacheOptions::default(), embedded))
+    });
     let content_mapped_parse_cache = init.content_mapped_parse_cache.clone().unwrap_or_else(|| {
         Arc::new(new_content_mapped_parse_cache(RefCountCacheOptions::default()))
     });

@@ -4,9 +4,12 @@ use tsrs_parser::parse_source_file_owned;
 use tsrs_tsoptions::{Mapper, is_supported_virtual_extension};
 
 use crate::host::{
-    Error, Project, Request, SupplementalFileCollisionError, TransformErrorKind,
+    Error, MappedResult, Project, Request, SupplementalFileCollisionError, TransformErrorKind,
     TransformResultFiles, new_transform_error,
 };
+
+/// Names the mapper of embedded code; starts with `BUILTIN_MAPPER_PREFIX`.
+const EMBEDDED_MAPPER: &str = "builtin:embedded";
 
 // SourceFiles is the canonical output and its unnamed supplemental compiler inputs.
 // transform.go:14 (Go's zero SourceFiles, which a host returns for a file it cannot read, has a nil Canonical.)
@@ -140,6 +143,52 @@ pub fn parse_result(
         });
     }
     Ok(files)
+}
+
+/// Adds the files that `embedded` made from a part of an ordinary source file (builtin.rs). `file` was parsed with
+/// `parse_options` and is not published yet. (tsrs-only)
+pub fn attach_embedded(
+    file: P<SourceFile>,
+    parse_options: &SourceFileParseOptions,
+    results: Vec<MappedResult>,
+) {
+    let original_text = file.text();
+    let mut supplemental = Vec::with_capacity(results.len());
+    for (i, result) in results.into_iter().enumerate() {
+        let Some(mappings) = result.mappings else {
+            continue;
+        };
+        if mappings.validate(&result.text, original_text).is_some() {
+            debug_assert!(false, "invalid mappings for a part of {}", parse_options.file_name);
+            continue;
+        }
+        let suffix = format!(".{i}{}", result.virtual_extension);
+        let mut options = parse_options.clone();
+        options.file_name.push_str(&suffix);
+        options.path = tspath::Path::new(format!("{}{suffix}", &*parse_options.path));
+        let script_kind = get_script_kind_from_file_name(&options.file_name);
+        let part = parse_source_file_owned(options, result.text, script_kind);
+        part.set_content_mapper_info(ContentMapperSourceFileInfo {
+            content_mapper: EMBEDDED_MAPPER,
+            transform_identity: "",
+            parse_options: parse_options.clone(),
+            virtual_file_name: part.get().file_name(),
+            original_text,
+            span_map: Some(mappings),
+            diagnostic_directives: alloc_slice(&result.diagnostic_directives),
+            supplemental_source_files: &[],
+            canonical_source_file: Some(file),
+        });
+        supplemental.push(part);
+    }
+    if !supplemental.is_empty() {
+        file.set_content_mapper_info(ContentMapperSourceFileInfo {
+            parse_options: parse_options.clone(),
+            original_text,
+            supplemental_source_files: alloc_slice(&supplemental),
+            ..Default::default()
+        });
+    }
 }
 
 // transform.go:123

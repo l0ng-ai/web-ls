@@ -2068,7 +2068,8 @@ impl SourceFile {
     // IsContentMapped reports whether this file was produced by a content mapper.
     // ast.go:2574
     pub fn is_content_mapped(&self) -> bool {
-        self.content_mapper_info.get().is_some()
+        // tsrs-only: an ordinary file can have supplemental files (tsrs_contentmapper builtin.rs) without being mapped.
+        self.content_mapper_info.get().is_some_and(|info| !info.content_mapper.is_empty())
     }
 
     // ContentMapper returns the identity of the content mapper that produced this file, or "" if the file

@@ -2536,7 +2536,9 @@ fn parse_json_config_file_content_worker(
             .iter()
             .any(|extension| content_mapper_extensions.contains(extension));
         if !is_claimed {
-            content_mapper_extensions.extend(mapper.definition.extensions.iter().cloned());
+            if !mapper.definition.referenced_only {
+                content_mapper_extensions.extend(mapper.definition.extensions.iter().cloned());
+            }
             content_mappers.push(mapper.clone());
         }
     }

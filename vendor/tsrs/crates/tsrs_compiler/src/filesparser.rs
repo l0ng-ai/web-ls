@@ -174,7 +174,9 @@ fn task_needs_parse(loader: &FileLoader, t: TaskId) -> bool {
                 &task.normalized_file_path,
                 loader.host.fs().use_case_sensitive_file_names(),
             );
-            if !loader.is_supported_extension(&canonical_file_name) {
+            if !loader.is_supported_extension(&canonical_file_name)
+                && !loader.is_referenced_only(&canonical_file_name)
+            {
                 return false;
             }
         }
@@ -233,7 +235,9 @@ fn load(ctx: &Context, t: TaskId, loader: &mut FileLoader) {
                 &normalized_file_path,
                 loader.host.fs().use_case_sensitive_file_names(),
             );
-            if !loader.is_supported_extension(&canonical_file_name) {
+            if !loader.is_supported_extension(&canonical_file_name)
+                && !loader.is_referenced_only(&canonical_file_name)
+            {
                 let include_reason = loader.tasks[t].include_reason;
                 if tspath::has_js_file_extension(&canonical_file_name) {
                     loader.tasks[t].data().processing_diagnostics.push(ProcessingDiagnostic::explaining(IncludeExplainingDiagnostic {
@@ -316,6 +320,24 @@ fn load(ctx: &Context, t: TaskId, loader: &mut FileLoader) {
                 }
                 Ok(resolved_ref) => loader.add_sub_task(t, &resolved_ref, None),
             }
+        }
+
+        // tsrs-only: files in other languages that the host finds this one refers to.
+        for file_name in loader.referenced_files(file) {
+            let include_reason = FileIncludeReason::new_referenced(
+                ReferenceKind::ReferenceFile,
+                loader.tasks[t].reason_path(),
+                None,
+                SyntheticImportKind::None,
+            );
+            let referenced = ResolvedRef {
+                file_name: std::borrow::Cow::Owned(file_name),
+                increase_depth: false,
+                elide_on_depth: false,
+                include_reason,
+                package_id: None,
+            };
+            loader.add_sub_task(t, &referenced, None);
         }
 
         loader.resolve_type_reference_directives(ctx, t);

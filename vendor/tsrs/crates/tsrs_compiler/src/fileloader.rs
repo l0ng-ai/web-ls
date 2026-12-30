@@ -401,6 +401,22 @@ pub(crate) fn process_all_program_files(
 }
 
 impl FileLoader {
+    // tsrs-only: the files that belong to the program `file` is in, though it does not import them
+    // (`CompilerHost::referenced_files`).
+    pub(crate) fn referenced_files(&self, file: P<SourceFile>) -> Vec<String> {
+        let mut files = self.host.referenced_files(file);
+        files.retain(|name| self.is_referenced_only(name) && self.host.fs().file_exists(name));
+        files
+    }
+
+    // tsrs-only: whether a built-in mapper translates the file where another one refers to it.
+    pub(crate) fn is_referenced_only(&self, file_name: &str) -> bool {
+        self.opts
+            .config
+            .get_content_mapper_for_file_name(file_name)
+            .is_some_and(|mapper| mapper.definition.referenced_only)
+    }
+
     pub(crate) fn to_path(&self, file: &str) -> Path {
         tspath::to_path(
             file,

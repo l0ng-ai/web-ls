@@ -32,6 +32,11 @@ pub trait CompilerHost: Send + Sync {
     // ContentMapperProject returns the project-scoped content mapper used by this host, or nil when the
     // command line has no content mappers. The project owns transform identity and lifecycle state.
     fn content_mapper_project(&self) -> Option<Arc<dyn Project>>;
+    // tsrs-only: names of files that belong to the program `file` is in, though it does not import them. Only existing
+    // files whose mapper is `referenced_only` are loaded.
+    fn referenced_files(&self, _file: P<SourceFile>) -> Vec<String> {
+        Vec::new()
+    }
     fn get_resolved_project_reference(
         &self,
         file_name: &str,
