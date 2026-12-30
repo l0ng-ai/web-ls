@@ -28,6 +28,7 @@ use tsrs_project::logging;
 use tsrs_vfs::FS;
 
 use crate::dynamic_queue::{DynamicQueue, new_dynamic_queue, wait_until};
+use crate::extension::{Dispatch, Extension};
 use crate::logger::{LoggerImpl, is_valid_log_verbosity, new_logger};
 use crate::lsconsts;
 use crate::lspwatcher;
@@ -52,6 +53,8 @@ pub struct ServerOptions {
     pub spawn: Option<SpawnFunc>,
     pub progress_delay: Duration, // delay before showing progress UI; 0 means no delay
     pub set_parent_process_id: Option<Box<dyn Fn(i32) + Send + Sync>>,
+    // tsrs-only: support for other languages (extension.rs).
+    pub extension: Option<Arc<dyn Extension>>,
 }
 
 pub type NpmInstallFunc = Arc<dyn Fn(&str, &[String]) -> Result<Vec<u8>, String> + Send + Sync>;
@@ -109,6 +112,7 @@ pub fn new_server(opts: ServerOptions) -> Arc<Server> {
         progress_delay: opts.progress_delay,
         project_progress: OnceLock::new(),
         start_watchdog: opts.set_parent_process_id,
+        extension: opts.extension,
         flake_logging: OnceLock::new(),
         api_sessions: Mutex::new(FxHashMap::default()),
     })
@@ -297,6 +301,7 @@ pub struct Server {
     project_progress: OnceLock<Arc<ProjectLoadingProgress>>,
 
     start_watchdog: Option<Box<dyn Fn(i32) + Send + Sync>>,
+    extension: Option<Arc<dyn Extension>>,
 
     flake_logging: OnceLock<lsproto::DiagnosticFlakeLogLevel>,
 
@@ -1655,6 +1660,43 @@ impl Server {
     ) -> Result<Option<AsyncWorkImpl>, Error> {
         let ctx = lsproto::with_client_capabilities(ctx, self.client_capabilities_arc());
 
+        if let Some(extension) = &self.extension
+            && self.session.get().is_some()
+        {
+            match extension.dispatch(&ctx, req)? {
+                Dispatch::Pass => {}
+                Dispatch::Handled => return Ok(None),
+                Dispatch::Edit(edit) => {
+                    self.send_client_request_fire_and_forget(
+                        lsproto::WORKSPACE_APPLY_EDIT_INFO,
+                        lsproto::ApplyWorkspaceEditParams { edit: *edit, ..Default::default() },
+                    )?;
+                    self.send_response(ResponseMessage {
+                        id: req.id.clone(),
+                        result: Some(lsproto::Value::Null),
+                        ..Default::default()
+                    })?;
+                    return Ok(None);
+                }
+                Dispatch::Respond(work) => {
+                    let (s, req) = (Arc::clone(self), Arc::clone(req));
+                    return Ok(Some(Box::new(move || {
+                        s.with_recover(&req, || {
+                            let result = work()?;
+                            if let Some(err) = ctx.err() {
+                                return Err(err.into());
+                            }
+                            s.send_response(ResponseMessage {
+                                id: req.id.clone(),
+                                result: Some(result),
+                                ..Default::default()
+                            })
+                        })
+                    })));
+                }
+            }
+        }
+
         if let Some(handler) = handlers().0.get(&req.method) {
             let start = Instant::now();
             let result = handler(self, &ctx, req);
@@ -1887,7 +1929,7 @@ impl Server {
             start_watchdog(process_id);
         }
 
-        let response = lsproto::InitializeResult {
+        let mut response = lsproto::InitializeResult {
             server_info: Some(lsproto::ServerInfo { name: "typescript".to_string(), version: Some(tsrs_core::version().to_string()) }),
             capabilities: lsproto::ServerCapabilities {
                 position_encoding: Some(self.position_encoding()),
@@ -1999,6 +2041,9 @@ impl Server {
                 ..Default::default()
             },
         };
+        if let Some(extension) = &self.extension {
+            extension.initialize(&mut response.capabilities);
+        }
 
         Ok(response)
     }
@@ -2040,6 +2085,9 @@ impl Server {
                     if let Some(s) = s.upgrade()
                         && let Some(session) = s.session.get()
                     {
+                        if let Some(extension) = &s.extension {
+                            extension.watched_files_changed(&changes);
+                        }
                         session.did_change_watched_files(&background_ctx, &changes);
                     }
                 });
@@ -2057,6 +2105,7 @@ impl Server {
 
         let initialize_params = Arc::clone(self.initialize_params.get().unwrap());
         let workspace_roots = get_initial_workspace_roots(&initialize_params);
+        let extension_roots = workspace_roots.clone();
         let mut workspace_folders = Vec::new();
         if let Some(lsproto::WorkspaceFoldersOrNull { workspace_folders: Some(folders) }) =
             &initialize_params.workspace_folders
@@ -2128,6 +2177,10 @@ impl Server {
                 run_external_code,
                 initial_workspace_roots: Some(workspace_roots),
                 initial_workspace_folders: workspace_folders,
+                builtin_content_mappers: self
+                    .extension
+                    .as_ref()
+                    .and_then(|extension| extension.content_mappers()),
                 ..Default::default()
             }),
             fs: self.fs.clone().expect("FS is required"),
@@ -2140,6 +2193,9 @@ impl Server {
             content_mapped_parse_cache: None,
         });
         let _ = self.session.set(Arc::clone(&session));
+        if let Some(extension) = &self.extension {
+            extension.initialized(&extension_roots, self.fs.clone().expect("FS is required"));
+        }
 
         let user_preferences = self.request_configuration(ctx)?;
         session.initialize_with_user_config(user_preferences);
@@ -2183,6 +2239,27 @@ impl Server {
 
         session.start_performance_telemetry();
 
+        if let Some(extension) = &self.extension
+            && self.watch_enabled.load(Ordering::SeqCst)
+        {
+            let watchers: Vec<lsproto::FileSystemWatcher> = extension
+                .watch_globs()
+                .into_iter()
+                .map(|glob| lsproto::FileSystemWatcher {
+                    glob_pattern: lsproto::PatternOrRelativePattern {
+                        pattern: Some(glob),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .collect();
+            if !watchers.is_empty()
+                && let Err(err) = self.watch_files(ctx, "extension-watch", watchers)
+            {
+                self.logger.error(&format!("extension files are not watched: {err}"));
+            }
+        }
+
         self.init_complete.1.call();
         Ok(())
     }
@@ -2202,6 +2279,9 @@ impl Server {
             builtin_watcher.close();
         }
         self.close_api_sessions();
+        if let Some(extension) = &self.extension {
+            extension.shutdown();
+        }
         self.session().close();
         Ok(lsproto::Null)
     }
@@ -2309,8 +2389,14 @@ impl Server {
                 "ignored {} watched file event(s) with an invalid URI",
                 params.changes.len() - changes.len()
             ));
+            if let Some(extension) = &self.extension {
+                extension.watched_files_changed(&changes);
+            }
             self.session().did_change_watched_files(ctx, &changes);
             return Ok(());
+        }
+        if let Some(extension) = &self.extension {
+            extension.watched_files_changed(&params.changes);
         }
         self.session().did_change_watched_files(ctx, &params.changes);
         Ok(())
@@ -2361,7 +2447,15 @@ impl Server {
     ) -> Result<lsproto::DocumentDiagnosticResponse, Error> {
         let ctx = context::with_checker_lifetime(ctx, context::CheckerLifetime::Diagnostics);
         if self.flake_logging() == lsproto::DiagnosticFlakeLogLevel::OFF {
-            return language_service.provide_diagnostics(&ctx, &params.text_document.uri);
+            let mut response =
+                language_service.provide_diagnostics(&ctx, &params.text_document.uri)?;
+            if let Some(extension) = &self.extension
+                && let Some(report) = &mut response.full_document_diagnostic_report
+            {
+                let uri = &params.text_document.uri;
+                extension.diagnostics(&ctx, language_service, uri, &mut report.items)?;
+            }
+            return Ok(response);
         }
         let direct = language_service.provide_diagnostics(&ctx, &params.text_document.uri)?;
         // Go runs a full `Program.Emit` (writing nothing) between the two diagnostics requests to provoke checker
@@ -2419,16 +2513,17 @@ impl Server {
     }
 
     // server.go:1907
-    #[expect(
-        clippy::unused_self,
-        reason = "Registered LSP handlers share a Server receiver so the dispatcher can call them uniformly."
-    )]
     fn handle_hover(
         self: &Arc<Self>,
         ctx: &Context,
         ls: &Arc<LanguageService>,
         params: &lsproto::HoverParams,
     ) -> Result<lsproto::HoverResponse, Error> {
+        if let Some(extension) = &self.extension
+            && let Some(response) = extension.hover(ctx, ls, params)?
+        {
+            return Ok(response);
+        }
         ls.provide_hover(ctx, params)
     }
 
@@ -2463,6 +2558,22 @@ impl Server {
 
     // server.go:1924
     fn handle_rename(
+        self: &Arc<Self>,
+        ctx: &Context,
+        params: &lsproto::RenameParams,
+        req: &RequestMessage,
+    ) -> Result<lsproto::RenameResponse, Error> {
+        let mut response = self.rename(ctx, params, req)?;
+        // tsrs-only (extension.rs).
+        if let Some(extension) = &self.extension
+            && let Some(edit) = &mut response.workspace_edit
+        {
+            extension.renamed(edit);
+        }
+        Ok(response)
+    }
+
+    fn rename(
         self: &Arc<Self>,
         ctx: &Context,
         params: &lsproto::RenameParams,
@@ -2687,17 +2798,19 @@ impl Server {
     }
 
     // server.go:2079
-    #[expect(
-        clippy::unused_self,
-        reason = "Registered LSP handlers share a Server receiver so the dispatcher can call them uniformly."
-    )]
     fn handle_folding_range(
         self: &Arc<Self>,
         ctx: &Context,
         ls: &Arc<LanguageService>,
         params: &lsproto::FoldingRangeParams,
     ) -> Result<lsproto::FoldingRangeResponse, Error> {
-        ls.provide_folding_range(ctx, &params.text_document.uri)
+        let mut response = ls.provide_folding_range(ctx, &params.text_document.uri)?;
+        // tsrs-only (extension.rs).
+        if let Some(extension) = &self.extension {
+            let ranges = response.folding_ranges.get_or_insert_default();
+            extension.folding_ranges(&params.text_document.uri, ranges);
+        }
+        Ok(response)
     }
 
     // server.go:2083
@@ -2729,16 +2842,17 @@ impl Server {
     }
 
     // server.go:2091
-    #[expect(
-        clippy::unused_self,
-        reason = "Registered LSP handlers share a Server receiver so the dispatcher can call them uniformly."
-    )]
     fn handle_definition(
         self: &Arc<Self>,
         ctx: &Context,
         ls: &Arc<LanguageService>,
         params: &lsproto::DefinitionParams,
     ) -> Result<lsproto::DefinitionResponse, Error> {
+        if let Some(extension) = &self.extension
+            && let Some(response) = extension.definition(ctx, ls, params)?
+        {
+            return Ok(response);
+        }
         ls.provide_definition(ctx, &params.text_document.uri, params.position)
     }
 
@@ -2772,16 +2886,17 @@ impl Server {
     }
 
     // server.go:2107
-    #[expect(
-        clippy::unused_self,
-        reason = "Registered LSP handlers share a Server receiver so the dispatcher can call them uniformly."
-    )]
     fn handle_completion(
         self: &Arc<Self>,
         ctx: &Context,
         language_service: &Arc<LanguageService>,
         params: &lsproto::CompletionParams,
     ) -> Result<lsproto::CompletionResponse, Error> {
+        if let Some(extension) = &self.extension
+            && let Some(response) = extension.completion(ctx, language_service, params)?
+        {
+            return Ok(response);
+        }
         language_service.provide_completion(
             ctx,
             &params.text_document.uri,
@@ -2984,17 +3099,18 @@ impl Server {
     }
 
     // server.go:2200
-    #[expect(
-        clippy::unused_self,
-        reason = "Registered LSP handlers share a Server receiver so the dispatcher can call them uniformly."
-    )]
     fn handle_code_action(
         self: &Arc<Self>,
         ctx: &Context,
         ls: &Arc<LanguageService>,
         params: &lsproto::CodeActionParams,
     ) -> Result<lsproto::CodeActionResponse, Error> {
-        ls.provide_code_actions(ctx, params)
+        let mut response = ls.provide_code_actions(ctx, params)?;
+        if let Some(extension) = &self.extension {
+            let actions = response.command_or_code_action_array.get_or_insert_default();
+            extension.code_actions(ctx, ls, params, actions)?;
+        }
+        Ok(response)
     }
 
     // server.go:2204

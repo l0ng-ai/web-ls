@@ -1,6 +1,7 @@
 // Go internal/lsp: the language server (docs/LSP.md).
 
 pub mod dynamic_queue;
+pub mod extension;
 mod logger;
 mod lsconsts;
 pub mod lspwatcher;

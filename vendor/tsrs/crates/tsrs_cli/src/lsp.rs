@@ -10,6 +10,15 @@ use crate::platform;
 
 // lsp.go:18
 pub fn run_lsp(ctx: &Context, args: &[String]) -> i32 {
+    run_lsp_with_extension(ctx, args, None)
+}
+
+/// `run_lsp` with support for other languages (`tsrs_lsp::extension`).
+pub fn run_lsp_with_extension(
+    ctx: &Context,
+    args: &[String],
+    extension: Option<Arc<dyn tsrs_lsp::extension::Extension>>,
+) -> i32 {
     let mut flag = FlagSet::new("lsp");
     flag.bool("stdio", "use stdio for communication");
     flag.string("pprofDir", "Generate pprof CPU/memory profiles to the given directory.");
@@ -58,6 +67,7 @@ pub fn run_lsp(ctx: &Context, args: &[String]) -> i32 {
         spawn: Some(platform::get_lsp_spawn()),
         progress_delay: Duration::from_millis(250),
         set_parent_process_id: new_parent_process_watchdog(&ctx, &stop, client_process_id),
+        extension,
     });
 
     let result = s.run(&ctx);
