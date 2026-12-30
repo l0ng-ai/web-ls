@@ -1,0 +1,5 @@
+# The version the pinned tsrs is built with.
+[toolchain]
+channel = "1.101.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

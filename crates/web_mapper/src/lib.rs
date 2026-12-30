@@ -131,6 +131,22 @@ fn transform(request: Request<'_>) -> TransformResultFiles {
     }
 }
 
+/// Names the template `x.html` that an Angular component in `x.ts` refers to.
+pub fn referenced(file: P<SourceFile>) -> Vec<String> {
+    if !file.imports().iter().any(|import| import.text() == "@angular/core") {
+        return Vec::new();
+    }
+    let Some(stem) = file.file_name().strip_suffix(".ts") else {
+        return Vec::new();
+    };
+    let template = format!("{stem}.html");
+    let name = tspath::get_base_file_name(&template);
+    if !file.text().contains("templateUrl") || !file.text().contains(&name) {
+        return Vec::new();
+    }
+    vec![template]
+}
+
 /// Translates the templates in the file's Angular components.
 pub fn embedded(file: P<SourceFile>) -> Vec<MappedResult> {
     angular_types::declarations(file)

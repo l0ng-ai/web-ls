@@ -122,7 +122,7 @@ fn is_owned(path: &str) -> bool {
 }
 
 /// Whether the file is the template of an Angular component, which TypeScript has. The same conditions as the
-/// program's (`angular_template` in `tsrs_compiler`).
+/// program's (`web_mapper::referenced`).
 fn is_angular_template(workspace: &Workspace, path: &str) -> bool {
     let Some(stem) = path.strip_suffix(".html") else {
         return false;
@@ -328,6 +328,7 @@ impl Extension for WebExtension {
             mappers: web_mapper::mappers(),
             host: Arc::new(web_mapper::BuiltinHost),
             embedded: Some(web_mapper::embedded),
+            referenced: Some(web_mapper::referenced),
         })
     }
 
