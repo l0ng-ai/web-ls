@@ -207,7 +207,9 @@ fn translate(
             if !is_written || matches!(name, "undefined" | "$any" | "$event") {
                 return;
             }
-            let mut pieces = Vec::new();
+            // What precedes the name also maps the cursor at its start. The space keeps that off `this`, which cannot
+            // be renamed.
+            let mut pieces = vec![Piece::Text(" ".to_string())];
             if free.is_shorthand {
                 pieces.push(Piece::Text(format!("{name}: ")));
             }

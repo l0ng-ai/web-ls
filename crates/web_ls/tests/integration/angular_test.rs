@@ -110,6 +110,32 @@ fn template_types() {
 }
 
 #[test]
+fn rename_at_start_of_expression() {
+    for usage in [
+        "{{ /*|*/count }}",
+        "{{/*|*/count}}",
+        "{{ 1 +/*|*/count }}",
+        "<p [title]=\" /*|*/count\"></p>",
+        "@if ( /*|*/count) {}",
+    ] {
+        let project = project(&[(TEMPLATE, usage), COMPONENT]);
+        let prepared: lsproto::PrepareRenamePlaceholder =
+            project.typed(Method::TEXT_DOCUMENT_PREPARE_RENAME, "");
+        assert_eq!(prepared.placeholder, "count", "{usage}");
+        let edit: lsproto::WorkspaceEdit =
+            project.typed(Method::TEXT_DOCUMENT_RENAME, r#","newName":"total""#);
+        let expected = [
+            (TEMPLATE.to_string(), usage.replace("/*|*/count", "total")),
+            (COMPONENT.0.to_string(), CLASS.replace("count = 1", "total = 1")),
+        ];
+        let mut found = project.apply(edit);
+        found.sort();
+        assert_eq!(found, expected, "{usage}");
+        project.close();
+    }
+}
+
+#[test]
 fn names_connect_class_and_template() {
     let template =
         "<p *ngIf=\"count\" (click)=\"count = 2\" [title]=\"{ count }\">{{ count | date }}</p>\n";
