@@ -1374,6 +1374,17 @@ fn merge_timings(into: &mut BTreeMap<String, (u64, u64)>, from: BTreeMap<String,
     }
 }
 
+/// Runs `rules` on one file of a program the caller already has, such as a language server's.
+pub fn lint_program_file(
+    program: &'static Program,
+    file: P<SourceFile>,
+    rules: &[ConfiguredRule],
+    options: Options,
+    checker: &mut tsrs_checker::Checker,
+) -> Result<Vec<Diagnostic>, String> {
+    lint_file(program, file, rules, options, checker, &mut BTreeMap::new())
+}
+
 fn lint_file(
     program: &'static Program,
     file: P<SourceFile>,
