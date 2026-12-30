@@ -4,7 +4,7 @@
   "description": "TypeScript, stylesheets, markup and component files in one language server",
   "version": "0.1.0",
   "private": true,
-  "license": "MIT",
+  "license": "Apache-2.0",
   "publisher": "tsrs",
   "engines": { "vscode": "^1.95.0" },
   "repository": { "type": "git", "url": "https://github.com/l0ng-ai/web-ls" },
