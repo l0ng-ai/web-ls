@@ -1,5 +1,7 @@
 //! Expressions embedded in markup.
 
+use tsrs_ast::Kind;
+use tsrs_scanner::lookup_keyword;
 use web_syntax::script::pattern_end;
 
 /// What to add after `text` to close every bracket, string and comment it opens. None if it closes one it did not
@@ -91,6 +93,26 @@ pub fn is_identifier(text: &str) -> bool {
     let mut chars = text.chars();
     chars.next().is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))
         && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+}
+
+/// Whether the text is a word such as `class`, which can name a property but no variable.
+pub fn is_reserved(text: &str) -> bool {
+    (Kind::FIRST_RESERVED_WORD..=Kind::LAST_RESERVED_WORD).contains(&lookup_keyword(text))
+}
+
+/// Whether the text has no code, only whitespace and comments.
+pub fn is_blank(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    loop {
+        let comment = if rest.starts_with("//") {
+            rest.find(['\n', '\r', '\u{2028}', '\u{2029}'])
+        } else if rest.starts_with("/*") {
+            rest.find("*/").map(|end| end + 2)
+        } else {
+            return rest.is_empty();
+        };
+        rest = comment.map_or("", |end| rest[end..].trim_start());
+    }
 }
 
 /// `my-name` -> `myName`

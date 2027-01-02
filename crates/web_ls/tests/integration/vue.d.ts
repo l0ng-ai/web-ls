@@ -51,6 +51,7 @@ declare global {
   function withDefaults<T, D>(props: T, defaults: D): Omit<T, keyof D> & { [K in keyof T & keyof D]-?: NonNullable<T[K]> };
   function defineEmits<T>(): T;
   function defineEmits(names: string[]): (event: string, ...args: any[]) => void;
+  function defineModel<T>(options: { default: (() => T) | (T extends string | number | boolean ? T : never) }): Ref<T>;
   function defineModel<T>(name?: string, options?: object): Ref<T | undefined>;
   function defineExpose(exposed: object): void;
   function defineSlots<T>(): T;

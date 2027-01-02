@@ -440,6 +440,9 @@ fn complete_template_expressions() {
         ("<p>{{ cou/*|*/ }}</p>", "count"),
         ("<p>{{ count.toF/*|*/ }}</p>", "toFixed"),
         ("<p :id=\"/*|*/\" />", "count"),
+        ("<p @click=\"/*|*/\" />", "count"),
+        ("<p v-if=\"/*|*/\" />", "count"),
+        ("<p v-if=\"cou/*|*/\" />", "count"),
         ("<Child :ti/*|*/ />", ":title"),
     ] {
         let source = in_template(
@@ -456,4 +459,257 @@ fn complete_template_expressions() {
         assert!(labels.iter().any(|label| label == expected), "{template}: {labels:?}");
         project.close();
     }
+}
+
+#[test]
+fn events_named_by_constants() {
+    let names = "export const CHANGE = 'change'\n";
+    let child = "<script setup lang=\"ts\">\nimport { CHANGE } from './names'\nconst more = ['open', 'close'] as \
+                 const\ndefineEmits([CHANGE, 'blur', ...more])\n</script>\n<template>{{ $emit(CHANGE, 1) }}{{ \
+                 $emit('blur') }}{{ $emit('close') }}/*|*/{{ $emit('nope') }}</template>\n";
+    let files = [("names.ts", names), ("Child.vue", child)];
+    assert_eq!(problems(&files), ["2345 'nope'"]);
+    let app = in_template(
+        "import Child from './Child.vue'",
+        "<Child @change=\"(value) => value\" @open=\"() => {}\" /><Child :onChange=\"1\" />",
+    );
+    let files =
+        [("names.ts", names), ("Child.vue", &child.replace("/*|*/", "")), ("App.vue", &app)];
+    assert_eq!(problems(&files), ["2322 onChange"]);
+    let source = in_template(
+        "// @ts-expect-error\nconst emit = defineEmits(['a', LOST])",
+        "{{ emit('a') }}",
+    );
+    assert_eq!(problems(&[("App.vue", &source)]), [""; 0]);
+}
+
+#[test]
+fn expected_errors_of_unused_variables() {
+    let config = CONFIG.replacen("\"strict\"", "\"noUnusedLocals\": true, \"strict\"", 1);
+    assert_ne!(config, CONFIG);
+    for (script, template, expected) in [
+        ("// @ts-expect-error unused\nconst lost = 1", "<p />", vec![]),
+        // Another comment can be between, and only one of the names has to be unused.
+        (
+            "// @ts-expect-error unused\n\n// more\nconst { a, b } = { a: 1, b: 2 }",
+            "{{ b }}",
+            vec![],
+        ),
+        (
+            "const {\n  // @ts-expect-error unused\n  a,\n  b,\n} = { a: 1, b: 2 }",
+            "{{ b }}",
+            vec![],
+        ),
+        // An error for all of the names is where the pattern starts.
+        (
+            "const {\n  // @ts-expect-error\n  a,\n  b,\n} = { a: 1, b: 2 }",
+            "<p />",
+            vec!["6198 {\n  // @ts-expect-error\n  a,\n  b,\n}", "2578 // @ts-expect-error"],
+        ),
+        ("// @ts-expect-error unused\nconst {\n  a,\n  b,\n} = { a: 1, b: 2 }", "<p />", vec![]),
+        (
+            "const Child = (p: { fooBar: string }) => p.fooBar\n// @ts-expect-error\nconst fooBar = 1",
+            "<Child :foo-bar />",
+            vec!["2322 foo-bar", "2578 // @ts-expect-error"],
+        ),
+        (
+            "// @ts-expect-error\nconst used = 1",
+            "{{ used.toFixed() }}",
+            vec!["2578 // @ts-expect-error"],
+        ),
+        (
+            "// @ts-expect-error\nconst used = 1",
+            "{{ used.nope }}",
+            vec!["2339 nope", "2578 // @ts-expect-error"],
+        ),
+        (
+            "// @ts-expect-error\nconst used = 1\nused.toFixed()",
+            "<p />",
+            vec!["2578 // @ts-expect-error"],
+        ),
+        (
+            "// @ts-expect-error\nconst vFocus = {}",
+            "<p v-focus />",
+            vec!["2578 // @ts-expect-error"],
+        ),
+        (
+            "// @ts-expect-error\nconst side = 'a'",
+            "<p v-focus:[side] />",
+            vec!["2578 // @ts-expect-error"],
+        ),
+        (
+            "// @ts-expect-error\nconst side = 'a'",
+            "<slot :name=\"side\" />",
+            vec!["2578 // @ts-expect-error"],
+        ),
+        (
+            "// @ts-expect-error\nconst name = 'a'",
+            "<slot :name />",
+            vec!["2578 // @ts-expect-error"],
+        ),
+        (
+            "import Child from './Child.vue'\n// @ts-expect-error\nconst side = 'a'",
+            "<Child title=\"a\"><template #[side] /></Child>",
+            vec!["2578 // @ts-expect-error"],
+        ),
+        (
+            "// @ts-expect-error\nconst emit = defineEmits<{ a: [] }>()",
+            "<p />",
+            vec!["2578 // @ts-expect-error"],
+        ),
+        (
+            "// @ts-expect-error\nimport Child from './Child.vue'",
+            "<Child title=\"a\" />",
+            vec!["2578 // @ts-expect-error"],
+        ),
+    ] {
+        let source = in_template(script, template);
+        let files =
+            [VUE, ("tsconfig.json", config.as_str()), ("App.vue", &source), ("Child.vue", CHILD)];
+        assert_eq!(errors(Project::new(&files)), expected, "{script} {template}");
+    }
+    let source = in_template("// @ts-expect-error\nconst lost = 1", "<p />");
+    assert_eq!(problems(&[("App.vue", &source)]), ["2578 // @ts-expect-error"]);
+}
+
+#[test]
+fn css_modules() {
+    let config = CONFIG.replacen(
+        "\"strict\"",
+        "\"noPropertyAccessFromIndexSignature\": true, \"strict\"",
+        1,
+    );
+    assert_ne!(config, CONFIG);
+    for (template, style, expected) in [
+        ("{{ $style.red.length }}{{ $style.red.nope }}", "<style module>", vec!["2339 nope"]),
+        (
+            "{{ $style.inner.length }}{{ $style['a-b'].length }}",
+            "<style module lang=\"scss\">",
+            vec![],
+        ),
+        // As in vue-tsc, a class that is not there is an error only with this option.
+        ("{{ $style.lost }}{{ $style['lost'] }}", "<style module>", vec!["4111 lost"]),
+        ("{{ $style.other }}", "<style module>", vec!["4111 other"]),
+        ("{{ box.red.length }}{{ $style.red }}", "<style module=\"box\">", vec!["2339 $style"]),
+        ("{{ $style.red }}", "<style>", vec!["2339 $style"]),
+        (
+            "<Child :title=\"$style.red\" /><Child :title=\"$style\" />",
+            "<style module>",
+            vec!["2322 title"],
+        ),
+    ] {
+        let source = format!(
+            "{}{style}\n.red {{ .inner {{ color: red }} }}\n.a-b {{ composes: other from global }}\n.red {{ top: 0 }}\n</style>\n",
+            in_template("import Child from './Child.vue'", template)
+        );
+        let files =
+            [VUE, ("tsconfig.json", config.as_str()), ("App.vue", &source), ("Child.vue", CHILD)];
+        assert_eq!(errors(Project::new(&files)), expected, "{template} {style}");
+    }
+}
+
+#[test]
+fn text_that_is_not_code() {
+    for (template, expected) in [
+        ("<p @click.stop=\"\" /><p @click=\" \" /><p v-on=\"\" /><p @[name]=\"\" />", vec![]),
+        ("<p v-if=\"\" /><p v-show=\"\" /><p v-html=\"\" /><p v-focus=\"\" />", vec![]),
+        ("<input v-model=\"\"><p v-for=\"\" /><p v-for=\"a in \" /><component :is=\"\" />", vec![]),
+        ("{{ }}{{}}{{ /* later */ }}{{ // later\n }}", vec![]),
+        ("<p v-if=\"/* later */\" @click=\"name.length; name.nope\" />", vec!["2339 nope"]),
+        ("<p @click=\"/* later */\" />", vec![]),
+        // A property without a value is an error in Vue.
+        ("<p :id=\"\" />", vec!["1003 "]),
+        ("<p v-bind=\"\" />", vec!["1003 "]),
+        ("<p :id=\"// its name\r'a'\" />", vec![]),
+        ("<template v-for=\"n in [1]\" :key=\"8 | n\"><p /></template>", vec![]),
+        ("<Child v-model:title=\"\" />", vec!["1003 "]),
+        ("<template :key=\"\"><p /></template>", vec!["1003 "]),
+        ("<p :[]=\"1\" />", vec!["1003 "]),
+        ("<twemoji:sleeping-face /><x:y :z=\"nope\"></x:y>", vec!["2339 nope"]),
+        ("<Child title=\"a\" x:y=\"1\" :x:z=\"nope\" />", vec!["2339 nope"]),
+        ("<label :for /><p :title :default />", vec!["2339 title"]),
+        ("<label :class />", vec!["2339 class"]),
+    ] {
+        let source = in_template(
+            "import Child from './Child.vue'\ndefineProps<{ for: string; default: string; name: string }>()",
+            template,
+        );
+        let files = [("App.vue", source.as_str()), ("Child.vue", CHILD)];
+        assert_eq!(problems(&files), expected, "{template}");
+    }
+}
+
+#[test]
+fn global_components_without_index_signatures() {
+    let config = CONFIG.replacen(
+        "\"strict\"",
+        "\"noPropertyAccessFromIndexSignature\": true, \"strict\"",
+        1,
+    );
+    assert_ne!(config, CONFIG);
+    let source = in_template("", "<RouterView />");
+    let files = [VUE, ("tsconfig.json", config.as_str()), ("App.vue", &source)];
+    assert_eq!(errors(Project::new(&files)), Vec::<String>::new());
+}
+
+#[test]
+fn components_that_are_functions() {
+    for (template, expected) in [
+        (
+            "<component :is=\"icon\" title=\"a\" /><component :is=\"icon\" /><icon title=\"a\" />",
+            vec![],
+        ),
+        ("<component :is=\"() => 'a'\" title=\"a\" />", vec![]),
+        ("<component :is=\"sized\" :size=\"1\" />", vec![]),
+        ("<component :is=\"sized\" size=\"a\" />", vec!["2322 size"]),
+        ("<component :is=\"sized\" />", vec!["2741 component"]),
+        ("<sized size=\"a\" />", vec!["2322 size"]),
+        ("<component :is=\"Child\" :title=\"1\" />", vec!["2322 title"]),
+        ("<component :is=\"icon\" :title=\"nope\" />", vec!["2339 nope"]),
+    ] {
+        let script = "import Child from './Child.vue'\nconst icon = () => 'a'\nconst sized = (props: { size: number \
+                      }) => props.size";
+        let source = in_template(script, template);
+        assert_eq!(problems(&[("App.vue", &source), ("Child.vue", CHILD)]), expected, "{template}");
+    }
+}
+
+#[test]
+fn classes_before_an_object_with_others() {
+    for (template, expected) in [
+        (
+            "<p class=\"x\" v-bind=\"all\" /><Child title=\"a\" :class=\"1\" style=\"top: 0\" v-bind=\"all\" />",
+            vec![],
+        ),
+        ("<p id=\"x\" v-bind=\"all\" />", vec!["2783 id=\"x"]),
+        ("<p :class=\"nope\" v-bind=\"all\" />", vec!["2339 nope"]),
+    ] {
+        let script =
+            "import Child from './Child.vue'\nconst all = { class: 'a', style: 'b', id: 'c' }";
+        let source = in_template(script, template);
+        assert_eq!(problems(&[("App.vue", &source), ("Child.vue", CHILD)]), expected, "{template}");
+    }
+}
+
+#[test]
+fn models_with_a_default() {
+    let model = in_template("const open = defineModel({ default: false })", "{{ open }}");
+    for (template, expected) in [
+        (
+            "<Model v-model=\"on\" /><Model :model-value=\"on\" @update:model-value=\"(v: boolean) => v\" />",
+            vec![],
+        ),
+        ("<Model :model-value=\"1\" />", vec!["2322 model-value"]),
+    ] {
+        let script =
+            "import { ref } from 'vue'\nimport Model from './Model.vue'\nconst on = ref(false)";
+        let source = in_template(script, template);
+        assert_eq!(
+            problems(&[("Model.vue", &model), ("App.vue", &source)]),
+            expected,
+            "{template}"
+        );
+    }
+    let source = in_template("const open = defineModel({ ['default']: false })", "{{ open.nope }}");
+    assert_eq!(problems(&[("App.vue", &source)]), ["2339 nope"]);
 }

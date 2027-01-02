@@ -52,6 +52,10 @@ pub struct Script {
     /// Values the template can use.
     bindings: Vec<&'static str>,
     names: FxHashSet<&'static str>,
+    /// The names of statements with a `@ts-expect-error` above one. The error can be that nothing uses them.
+    expecting: Vec<&'static str>,
+    /// Names that the template uses.
+    pub used: FxHashSet<String>,
     /// Names of the `components` option.
     pub components: Vec<String>,
     pub edits: Vec<Edit>,
@@ -59,6 +63,8 @@ pub struct Script {
     pub template_refs: Vec<(&'static str, u32)>,
     /// Variables of the statements with these calls, which are no components.
     pub ref_variables: Vec<&'static str>,
+    /// What the `<style module>` blocks add to the names of the template, with the types.
+    pub style_modules: Vec<(String, String)>,
     /// The type of the `filters` option of version 2.
     pub filters: Option<String>,
     file: Option<P<SourceFile>>,
@@ -157,7 +163,22 @@ impl Script {
     }
 
     fn declare(&mut self, statement: P<Node>) {
-        declared_names(statement, &mut |name| self.bindings.push(name.text()));
+        let mut names = Vec::new();
+        declared_names(statement, &mut |name| names.push(name));
+        // If nothing uses any of the names, the error is where they start.
+        if names.iter().chain([&statement]).any(|&node| self.expects_error(node)) {
+            self.expecting.extend(names.iter().map(|name| name.text()));
+        }
+        self.bindings.extend(names.iter().map(|name| name.text()));
+    }
+
+    fn expects_error(&self, node: P<Node>) -> bool {
+        let before = &self.file.unwrap().text()[..self.start(node) as usize];
+        // TypeScript looks past other comments and empty lines.
+        let lines = before.rsplit('\n').skip(1).map(str::trim_start);
+        lines
+            .take_while(|line| line.is_empty() || line.starts_with("//") || line.starts_with("/*"))
+            .any(|line| line.contains("@ts-expect-error"))
     }
 
     /// Whether the node has a call of `useTemplateRef`, outside of its functions.
@@ -388,21 +409,20 @@ impl Script {
                 }
             }
             "defineEmits" => {
+                self.used.extend(variable);
                 if let Some(&argument) = call.type_arguments().first() {
                     let emits = self.emits_of(argument, code);
                     self.emits.push(emits);
                 } else if let Some(argument) = argument {
                     let options = self.text(argument, code);
                     if argument.kind() == Kind::ArrayLiteralExpression {
-                        let names: Vec<String> = argument
-                            .elements()
-                            .iter()
-                            .filter(|element| element.kind() == Kind::StringLiteral)
-                            .map(|element| {
-                                format!("{}: (...args: any[]) => any", quoted(element.text()))
-                            })
-                            .collect();
-                        self.emits.push(format!("{{ {} }}", names.join("; ")));
+                        // The names can be constants. A `@ts-expect-error` above the statement stays there.
+                        let text = format!("\n;const __VLS_emitNames = ({options}) as const;\n");
+                        self.insert(statement.end().source_offset().unwrap_or_default(), text);
+                        self.emits.push(
+                            "{ [K in (typeof __VLS_emitNames)[number]]: (...args: any[]) => any }"
+                                .to_string(),
+                        );
                     } else {
                         let text = format!("const __VLS_emitOptions = ({options});\n");
                         self.insert(self.start(statement), text);
@@ -416,7 +436,10 @@ impl Script {
                     .map_or("modelValue", |argument| argument.text());
                 let value = match (&type_argument, &variable) {
                     (Some(argument), _) => argument.clone(),
-                    (None, Some(variable)) => format!("(typeof {variable})[\"value\"]"),
+                    (None, Some(variable)) => match default_kind(call) {
+                        Some(kind) => kind.to_string(),
+                        None => format!("(typeof {variable})[\"value\"]"),
+                    },
                     (None, None) => "any".to_string(),
                 };
                 let is_required = self.text(call, code).contains("required: true");
@@ -425,7 +448,10 @@ impl Script {
                 let event = quoted(&format!("update:{model}"));
                 self.emits.push(format!("{{ {event}: (value: {value}) => any }}"));
             }
-            "defineSlots" => self.slots = type_argument,
+            "defineSlots" => {
+                self.slots = type_argument;
+                self.used.extend(variable);
+            }
             "defineExpose" => {
                 if let Some(argument) = argument {
                     let options = self.text(argument, code).to_string();
@@ -496,7 +522,12 @@ impl Script {
             let props = self.own_props.as_deref().unwrap_or("{}");
             let object = props.strip_prefix("typeof ").unwrap_or_default();
             for name in self.names_in_order().iter().filter(|name| **name != object) {
-                let _ = write!(text, " {name}: typeof {name};");
+                // `typeof` would be a use.
+                if self.expecting.contains(name) && !self.used.contains(*name) {
+                    let _ = write!(text, " {name}: any;");
+                } else {
+                    let _ = write!(text, " {name}: typeof {name};");
+                }
             }
             text.push_str(" };\n");
             text.push_str("type __VLS_Self = __VLS_Instance<__VLS_Props, __VLS_Emits>;\n");
@@ -523,7 +554,11 @@ impl Script {
         {
             let _ = write!(text, " {name}: typeof {name};");
         }
-        text.push_str(" };\n");
+        text.push_str(" }");
+        for (name, classes) in self.style_modules.iter().filter(|(name, _)| !self.has(name)) {
+            let _ = write!(text, " & {{ {}: {classes} }}", property_key(name));
+        }
+        text.push_str(";\n");
         let _ = writeln!(
             text,
             "type __VLS_Public = InstanceType<__VLS_Component> & {{ $slots: {slots} }};"
@@ -593,5 +628,34 @@ impl Script {
     fn names_in_order(&self) -> Vec<&'static str> {
         let mut seen = FxHashSet::default();
         self.bindings.iter().copied().filter(|&name| seen.insert(name)).collect()
+    }
+}
+
+/// The type of others that a `defineModel` with only a default takes: TypeScript infers `false` for `default: false`.
+fn default_kind(call: P<Node>) -> Option<&'static str> {
+    let options = call
+        .arguments()
+        .iter()
+        .find(|argument| argument.kind() == Kind::ObjectLiteralExpression)?;
+    let find = |wanted: &str| {
+        options.properties().iter().find(|property| {
+            property.name().is_some_and(|name| {
+                matches!(name.kind(), Kind::Identifier | Kind::StringLiteral)
+                    && name.text() == wanted
+            })
+        })
+    };
+    if find("type").is_some() {
+        return None;
+    }
+    let default = find("default")?;
+    if default.kind() != Kind::PropertyAssignment {
+        return None;
+    }
+    match default.initializer()?.kind() {
+        Kind::TrueKeyword | Kind::FalseKeyword => Some("boolean"),
+        Kind::StringLiteral => Some("string"),
+        Kind::NumericLiteral => Some("number"),
+        _ => None,
     }
 }

@@ -20,6 +20,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::Kind as SyntaxKind;
 use tsrs_core::{ScriptKind, tspath};
 use tsrs_spanmap::{Feature, Kind};
+use web_syntax::css::{self, Dialect};
+use web_syntax::{NameKind, Role};
 
 use crate::code::{Code, Edit, LINK, Piece, Span, script_kind};
 use crate::expression::{camelize, capitalize, is_identifier, quoted};
@@ -54,7 +56,7 @@ type __VLS_PublicOptions<T> = { [K in keyof T]: T[K] extends { type: BooleanCons
 type __VLS_ElementOf<K extends string> = K extends keyof HTMLElementTagNameMap ? HTMLElementTagNameMap[K] : K extends keyof SVGElementTagNameMap ? SVGElementTagNameMap[K] : Element;
 type __VLS_RefOf<T> = __VLS_Any<T> extends true ? any : T extends new (...args: any) => infer I ? I : T extends (props: any, context: any, expose: infer E, ...rest: any) => infer R ? __VLS_Any<E> extends true ? R : NonNullable<E> extends (exposed: infer X) => any ? X : any : any;
 type __VLS_PropsOf<I> = __VLS_IsVue2 extends true ? {} : I extends { $props: infer P } ? P : {};
-declare function __VLS_use<T>(component: T): __VLS_Any<T> extends true ? (props: Record<string, any>) => any : [T] extends [new (...args: any) => any] ? (props: __VLS_PropsOf<__VLS_InstanceOf<T>> & __VLS_Rest) => __VLS_InstanceOf<T> : [T] extends [(...args: any) => any] ? T : (props: Record<string, any>) => any;
+declare function __VLS_use<T>(component: T): __VLS_Any<T> extends true ? (props: Record<string, any>) => any : [T] extends [new (...args: any) => any] ? (props: __VLS_PropsOf<__VLS_InstanceOf<T>> & __VLS_Rest) => __VLS_InstanceOf<T> : [T] extends [() => any] ? (props: {}) => ReturnType<T> : [T] extends [(...args: any) => any] ? T : (props: Record<string, any>) => any;
 declare function __VLS_slot<T, K extends string>(component: T, name: K): T extends { $slots: infer S } ? K extends keyof S ? NonNullable<S[K]> extends (props: infer P, ...args: any) => any ? P : any : any : any;
 type __VLS_Each<T> = __VLS_Any<T> extends true ? any : T extends number ? [number, number] : T extends Iterable<infer U> ? [U, number] : [T[keyof T], Extract<keyof T, string>, number];
 declare function __VLS_each<T>(source: T): __VLS_Each<NonNullable<T>>[];
@@ -123,7 +125,7 @@ pub fn generate(file_name: &str, source: &str) -> Output {
         });
     let extension = if has_jsx || matches!(lang, "tsx" | "jsx") { ".tsx" } else { ".ts" };
     let script_kind = if extension == ".tsx" { ScriptKind::TSX } else { ScriptKind::TS };
-    let Generator { code, expressions, tags, refs, has_filters, .. } = generator;
+    let Generator { code, expressions, tags, refs, directives, has_filters, .. } = generator;
 
     let edits = with_syntax_tree(file_name, &code.text, extension, script_kind, |file| {
         let mut script =
@@ -144,6 +146,7 @@ pub fn generate(file_name: &str, source: &str) -> Output {
         };
 
         let mut globals = Vec::new();
+        let mut used = Vec::new();
         let template = file.statements().nodes().iter().copied().find(|statement| {
             statement.kind() == SyntaxKind::FunctionDeclaration
                 && statement.name().is_some_and(|name| name.text() == "__VLS_template")
@@ -158,6 +161,9 @@ pub fn generate(file_name: &str, source: &str) -> Output {
                 let is_own = script.has(name);
                 if !is_written || !is_own && GLOBALS.split_ascii_whitespace().any(|g| g == name) {
                     return;
+                }
+                if is_own {
+                    used.push(name.to_string());
                 }
                 let mut pieces = Vec::new();
                 if free.is_shorthand {
@@ -217,7 +223,7 @@ pub fn generate(file_name: &str, source: &str) -> Output {
                 // Those that are registered for all, such as the router's, lead to where their package declares them.
                 let name = capitalize(&camel);
                 globals.push(Piece::Text(
-                    "({} as import(\"vue\").GlobalComponents & Record<string, any>).".to_string(),
+                    "({} as import(\"vue\").GlobalComponents & Record<string, any>)[\"".to_string(),
                 ));
                 globals.push(Piece::Source {
                     kind: if name == text { Kind::VERBATIM } else { Kind::ALIAS },
@@ -225,7 +231,7 @@ pub fn generate(file_name: &str, source: &str) -> Output {
                     span: tag.span,
                     features: Feature::Definition | Feature::TypeDefinition,
                 });
-                globals.push(Piece::Text(", ".to_string()));
+                globals.push(Piece::Text("\"], ".to_string()));
                 let global =
                     format!("__VLS_Global<{}, {}>", quoted(&capitalize(&camel)), quoted(text));
                 let value = Piece::Text(format!("{{}} as {global}"));
@@ -259,6 +265,9 @@ pub fn generate(file_name: &str, source: &str) -> Output {
         links_text.append(&mut globals);
         links_text.push(Piece::Text("]".to_string()));
         edits.push(Edit { start: links, end: links, pieces: links_text });
+        script.used.extend(used);
+        script.used.extend(directives);
+        script.style_modules = style_modules(&blocks, source);
         let mut declarations = script.declarations();
         declarations.insert(0, Piece::Text("const __VLS_ctx = {} as __VLS_Names;\n".to_string()));
         if has_filters {
@@ -297,6 +306,31 @@ fn push_script(code: &mut Code, source: &str, script: &Element) -> (u32, u32) {
     let end = code.len();
     code.push("\n;\n");
     (start, end)
+}
+
+/// The names and types of the `<style module>` blocks.
+fn style_modules(blocks: &[Element], source: &str) -> Vec<(String, String)> {
+    let styles = blocks.iter().filter(|block| block.tag.text(source) == "style");
+    styles
+        .filter_map(|style| {
+            let module = style.attribute(source, "module")?;
+            let name = module.value.map_or("", |name| name.text(source));
+            // Any other class is a string, too, as in vue-tsc.
+            let mut classes = "Record<string, string> & {".to_string();
+            let dialect = Dialect::from_extension(style.value(source, "lang").unwrap_or("css"));
+            let facts =
+                dialect.map(|dialect| css::parse(style.content.text(source), dialect).facts);
+            let mut seen = FxHashSet::default();
+            for fact in facts.iter().flatten() {
+                let is_class = fact.kind == NameKind::Class && fact.role == Role::Definition;
+                if is_class && seen.insert(&fact.name) {
+                    let _ = write!(classes, " {}: string;", quoted(&fact.name));
+                }
+            }
+            classes.push_str(" }");
+            Some((if name.is_empty() { "$style" } else { name }.to_string(), classes))
+        })
+        .collect()
 }
 
 /// `color: v-bind(name)`
