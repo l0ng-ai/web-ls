@@ -1,4 +1,4 @@
-//! The theme and variants of a project: Tailwind's own with those that its stylesheets add.
+//! The theme, utilities and variants of a project: Tailwind's own with those that its stylesheets add.
 
 use std::collections::BTreeMap;
 use std::iter;
@@ -112,10 +112,20 @@ impl Theme {
     }
 }
 
+/// A utility that a stylesheet defines.
+pub struct Own {
+    pub declarations: Box<str>,
+}
+
 pub struct Design {
     pub theme: Theme,
+    pub utilities: FxHashMap<Box<str>, Own>,
+    /// The ones for all values of some kind, by what is before the dash: `@utility tab-*`.
+    pub families: FxHashMap<Box<str>, Own>,
     /// The variants that a stylesheet defines, each with its rule if that is one selector.
     pub variants: BTreeMap<Box<str>, Box<str>>,
+    /// Classes that are not generated: `@source not inline("…")`.
+    pub blocked: FxHashSet<Box<str>>,
     pub prefix: Option<Box<str>>,
 }
 
@@ -131,6 +141,38 @@ struct Reader<'a> {
 fn quoted(text: &str) -> Option<&str> {
     let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
     text[1..].split(quote).next()
+}
+
+/// How many names one pattern can stand for.
+const MAX_EXPANDED: usize = 10_000;
+
+/// The names that `{hover:,}p-{1..4}` stands for.
+fn expand(pattern: &str) -> Vec<String> {
+    let Some((before, rest)) = pattern.split_once('{') else {
+        return vec![pattern.to_string()];
+    };
+    let mut open = 1;
+    let end = rest.bytes().position(|b| {
+        open += i32::from(b == b'{') - i32::from(b == b'}');
+        open == 0
+    });
+    let Some((inner, after)) = end.map(|end| (&rest[..end], &rest[end + 1..])) else {
+        return Vec::new();
+    };
+    let numbers: Option<Vec<i64>> = inner.split("..").map(|part| part.parse().ok()).collect();
+    let parts = match numbers.as_deref() {
+        Some([from, to, step @ ..]) if step.len() < 2 && step != [0] => {
+            let step = step.first().map_or(1, |step| step.unsigned_abs());
+            let (low, high) = (*from.min(to), *from.max(to));
+            let count = (low.abs_diff(high) / step).min(MAX_EXPANDED as u64) as i64;
+            let step = if from > to { -(step as i64) } else { step as i64 };
+            (0..=count).map(|i| (from + i * step).to_string()).collect()
+        }
+        _ => super::value::segment(inner, b',').into_iter().flat_map(expand).collect::<Vec<_>>(),
+    };
+    let tails = expand(after);
+    let names = tails.iter().flat_map(|tail| parts.iter().map(move |part| (part, tail)));
+    names.map(|(part, tail)| format!("{before}{part}{tail}")).take(MAX_EXPANDED).collect()
 }
 
 /// The argument of a function in an at-rule's prelude: `prefix(tw)`.
@@ -162,6 +204,7 @@ impl Reader<'_> {
                     }
                 }
                 "@theme" => self.theme(&sheet, &text, i, is_inline),
+                "@utility" => self.utility(&sheet, &text, i),
                 "@custom-variant" => {
                     let name = prelude.split([' ', '(', '{']).next().unwrap_or_default();
                     let rule = prelude[name.len()..]
@@ -179,6 +222,14 @@ impl Reader<'_> {
                 }
                 "@tailwind" if matches!(prelude, "base" | "components" | "preflight") => {
                     self.is_old = true;
+                }
+                "@source" => {
+                    let blocked = prelude
+                        .strip_prefix("not")
+                        .and_then(|rest| rest.trim_start().strip_prefix("inline("))
+                        .and_then(quoted);
+                    let names = blocked.into_iter().flat_map(str::split_ascii_whitespace);
+                    self.design.blocked.extend(names.flat_map(expand).map(Box::from));
                 }
                 _ => {}
             }
@@ -251,6 +302,44 @@ impl Reader<'_> {
                 let name = node.name.text(text).replace('\\', "");
                 self.design.theme.add(&name, node.value.text(text).trim(), is_inline, is_default);
             }
+        }
+    }
+
+    fn utility(&mut self, sheet: &Stylesheet, text: &str, block: usize) {
+        let name = sheet.nodes[block].value.text(text).trim();
+        let mut declarations = String::new();
+        for node in sheet.nodes.iter().filter(|node| node.parent == Some(block as u32)) {
+            if node.kind == NodeKind::Declaration {
+                let (name, value) = (node.name.text(text), node.value.text(text).trim());
+                if !declarations.is_empty() {
+                    declarations.push_str("; ");
+                }
+                declarations.push_str(name);
+                declarations.push_str(": ");
+                declarations.push_str(value);
+            } else {
+                // Shown as it is written, on one line.
+                if !declarations.is_empty() {
+                    declarations.push_str("; ");
+                }
+                let written = node.range.text(text).trim_end_matches(';');
+                let words: Vec<&str> = written.split_ascii_whitespace().collect();
+                declarations.push_str(&words.join(" ").replace("; ", ";"));
+            }
+        }
+        // Tailwind refuses one that is empty.
+        if declarations.is_empty() || super::value::is_deep(&declarations) {
+            return;
+        }
+        let own = Own { declarations: declarations.into() };
+        if let Some(root) = name.strip_suffix("-*") {
+            self.design.families.insert(root.into(), own);
+        } else {
+            // What is defined twice has the declarations of both.
+            let before = self.design.utilities.remove(name);
+            let before = before.map_or_else(String::new, |own| format!("{}; ", own.declarations));
+            let declarations = (before + &own.declarations).into();
+            self.design.utilities.insert(name.into(), Own { declarations });
         }
     }
 }
@@ -437,7 +526,14 @@ impl Package {
     fn make(&self, index: &Index, main: Option<&Arc<str>>) -> Option<Design> {
         let mut reader = Reader {
             index,
-            design: Design { theme: Theme::default(), variants: BTreeMap::default(), prefix: None },
+            design: Design {
+                theme: Theme::default(),
+                utilities: FxHashMap::default(),
+                families: FxHashMap::default(),
+                variants: BTreeMap::default(),
+                blocked: FxHashSet::default(),
+                prefix: None,
+            },
             seen: FxHashSet::default(),
             is_old: false,
         };

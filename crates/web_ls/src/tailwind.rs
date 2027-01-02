@@ -4,6 +4,7 @@
 
 mod class;
 mod design;
+mod family;
 pub mod lists;
 mod table;
 mod theme_path;
@@ -21,6 +22,9 @@ use self::design::{Design, Package};
 use self::table::table;
 use crate::Workspace;
 use crate::document::Document;
+
+/// The steps of the spacing scale that completion offers.
+const SPACING_STEPS: &str = "0 0.5 1 1.5 2 2.5 3 3.5 4 5 6 7 8 9 10 11 12 14 16 20 24 28 32 36 40 44 48 52 56 60 64 72 80 96";
 
 /// What the packages make, until a stylesheet changes.
 #[derive(Default)]
@@ -94,15 +98,16 @@ fn complete(typed: &str, design: &Design) -> Vec<Utility> {
     let mut added = FxHashSet::default();
     let mut add = |name: &str, css: String| {
         let whole = format!("{lead}{name}");
-        if added.insert(name.to_string()) {
+        if added.insert(name.to_string()) && !design.blocked.contains(&*whole) {
             result.push(Utility { name: whole, css });
         }
     };
     let css_of =
         |name: &str| class::generate(name, design).map(|found| class::show(&found, design));
     // Two that Tailwind offers are not in the table by their name.
-    let mut names: Vec<&str> =
-        ["container", "shadow"].into_iter().filter(|name| name.starts_with(class)).collect();
+    let own = design.utilities.keys().map(|name| &**name).chain(["container", "shadow"]);
+    let mut names: Vec<&str> = own.filter(|name| name.starts_with(class)).collect();
+    names.sort_unstable();
     let is_shown = |name: &&&str| name.starts_with(class) && !table().classes[**name].is_hidden;
     names.extend(table().names.iter().filter(is_shown));
     for name in names {
@@ -133,12 +138,35 @@ fn complete(typed: &str, design: &Design) -> Vec<Utility> {
             }
         }
     }
+    let mut families: Vec<_> = design.families.iter().collect();
+    families.sort_unstable_by_key(|(root, _)| *root);
+    for (root, family) in families {
+        if class.strip_prefix(&**root).is_some_and(|rest| rest.starts_with('-')) {
+            let names = family::names(family, "--value(", design);
+            for name in names.into_iter().map(|value| format!("{root}-{value}")) {
+                if name.starts_with(class)
+                    && let Some(css) = css_of(&name)
+                {
+                    add(&name, css);
+                }
+            }
+        } else if root.starts_with(class) {
+            add(&format!("{root}-"), String::new());
+        }
+    }
     // The opacity of a color or the line height of a text size.
     if let Some((plain, _)) = class.split_once('/')
         && !class.contains(['[', '('])
     {
         let steps = (0..=20).map(|step| (step * 5).to_string());
         let heights = design.theme.names("--leading").map(|(name, _)| name.to_string());
+        let own = design.families.iter().filter(|(root, _)| {
+            plain.strip_prefix(&***root).is_some_and(|rest| rest.starts_with('-'))
+        });
+        let mut own: Vec<_> =
+            own.flat_map(|(_, family)| family::names(family, "--modifier(", design)).collect();
+        own.sort_unstable();
+        let heights = heights.chain(own.into_iter().map(str::to_string));
         let name_of = |modifier: String| format!("{plain}/{modifier}");
         let has_opacity = class::generate(&name_of("50".to_string()), design)
             .and_then(|found| found.source)
@@ -183,7 +211,8 @@ fn complete(typed: &str, design: &Design) -> Vec<Utility> {
 /// The CSS of one class. None if it is not a utility.
 fn css_of(class: &str, design: &Design) -> Option<String> {
     let parts = class::parse(class, design)?;
-    let generated = class::generate(parts.base, design)?;
+    let generated =
+        class::generate(parts.base, design).filter(|_| !design.blocked.contains(class))?;
     let declarations = class::show(&generated, design);
     if declarations.is_empty() || !class::has_variants(&parts, design) {
         return None;

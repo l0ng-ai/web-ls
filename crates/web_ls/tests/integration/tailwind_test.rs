@@ -85,7 +85,7 @@ const THEMED: (&str, &str) = (
     "app.css",
     "@import \"tailwindcss\";\n@import \"./theme.css\";\n@theme inline { --color-surface: var(--surface); }\n\
      @theme { --breakpoint-3xl: 120rem; --color-mint: oklch(72% 0.11 178); }\n\
-     @custom-variant dark (&:is(.dark *));\n",
+     @utility card { padding: 1rem; color: red }\n@custom-variant dark (&:is(.dark *));\n",
 );
 const IMPORTED: (&str, &str) =
     ("theme.css", "@theme { --color-leaf: #00ff00; --shadow-card: 0 1px 2px red }\n");
@@ -139,6 +139,7 @@ fn generated() {
         ("bg-/*|*/leaf", "background-color: var(--color-leaf);"),
         ("[scrollbar-gutter:/*|*/stable]", "scrollbar-gutter: stable;"),
         ("[color:/*|*/var(--a_b)]", "color: var(--a_b);"),
+        ("ca/*|*/rd", "padding: 1rem;\ncolor: red;"),
         ("w-/*|*/[calc(1px+2px)]", "width: 3px;"),
         ("min-[992px]:p-/*|*/4", "@variant min-[992px] {\n  padding: 1rem;\n}"),
         ("[&_input]:p-/*|*/4", "@variant [&_input] {\n  padding: 1rem;\n}"),
@@ -157,6 +158,7 @@ fn generated() {
 fn names_of_the_project() {
     for (source, expected) in [
         ("<p class=\"border-su/*|*/\"></p>\n", "border-surface"),
+        ("<p class=\"ca/*|*/\"></p>\n", "card"),
         ("<p class=\"3x/*|*/\"></p>\n", "3xl:"),
         ("<p class=\"group-ho/*|*/\"></p>\n", "group-hover:"),
         ("<p [ngClass]=\"{ 'bg-le/*|*/': b }\"></p>\n", "bg-leaf"),
@@ -168,18 +170,78 @@ fn names_of_the_project() {
 }
 
 #[test]
-fn hover_of_own_classes() {
-    let theme = ("app.css", "@import \"tailwindcss\";\n.dark .flex { color: red }\n");
-    let (class, expected) = (
-        "flex",
-        "```css\ndisplay: flex;\n```\napp.css\n```scss\n.dark .flex { color: red }\n```\n",
+fn families() {
+    let theme = (
+        "app.css",
+        "@import \"tailwindcss\";\n@theme { --step-few: 2; --color-brand: #123456 }\n\
+         @utility pace-* { --pace: --value(--step-*, integer, 'big', [integer]); }\n\
+         @utility glow-* { --glow: --value(--color, [color]); --glow: color-mix(in oklch, --value(--color) calc(--modifier(integer) * 1%), red) }\n\
+         @utility slide-* { left: --spacing(--value(number)); left: calc(--value(ratio) * 100%) }\n",
     );
-    let source = format!("<p class=\"/*|*/{class}\"></p>\n");
-    let project = Project::new(&[PACKAGE, theme, ("a.html", &source)]);
-    let response: lsproto::HoverResponse = project.typed(Method::TEXT_DOCUMENT_HOVER, "");
-    project.close();
-    let found = response.hover.and_then(|hover| hover.contents.markup_content);
-    assert_eq!(found.map(|content| content.value).as_deref(), Some(expected), "{class}");
+    for (class, expected) in [
+        ("pace-4", Some("--pace: 4;")),
+        ("pace-few", Some("--pace: 2;")),
+        ("pace-big", Some("--pace: big;")),
+        ("pace-[8]", Some("--pace: 8;")),
+        ("pace-1.5", None),
+        ("pace-small", None),
+        ("pace-[red]", None),
+        ("pace", None),
+        ("pace-4/2", None),
+        ("glow-brand", Some("--glow: var(--color-brand);")),
+        ("glow-[#fff]", Some("--glow: #fff;")),
+        ("slide-2", Some("left: 0.5rem;")),
+        ("slide-1/2", Some("left: 50%;")),
+    ] {
+        let source = format!("<p class=\"/*|*/{class}\"></p>\n");
+        let project = Project::new(&[PACKAGE, theme, ("a.html", &source)]);
+        let response: lsproto::HoverResponse = project.typed(Method::TEXT_DOCUMENT_HOVER, "");
+        project.close();
+        let found = response.hover.and_then(|hover| hover.contents.markup_content);
+        let expected = expected.map(|css| format!("```css\n{css}\n```\n"));
+        assert_eq!(found.map(|content| content.value), expected, "{class}");
+    }
+    for (typed, expected) in [
+        ("shado", "shadow"),
+        ("pace-f", "pace-few"),
+        ("pace-b", "pace-big"),
+        ("slide-1", "slide-1.5"),
+        ("glow-br", "glow-brand"),
+        ("bg-brand/5", "bg-brand/50"),
+        ("text-sm/ti", "text-sm/tight"),
+    ] {
+        let source = format!("<p class=\"{typed}/*|*/\"></p>\n");
+        let found = complete(&[PACKAGE, theme, ("a.html", &source)]);
+        assert!(found.iter().any(|(name, _)| name == expected), "{typed}: {found:?}");
+    }
+}
+
+#[test]
+fn hover_of_own_classes() {
+    let theme = (
+        "app.css",
+        "@import \"tailwindcss\";\n@utility page { @apply mx-auto w-full; }\n@utility touch {\n  top: 0;\n  &:hover {\n    left: 0; right: 0;\n  }\n}\n.dark .flex { color: red }\n\
+         @utility hidden { top: 0 }\n@utility twice { top: 0 }\n@utility twice { left: 0 }\n\
+         @utility tab-* { tab-size: --value(integer, --default(4)) }\n",
+    );
+    for (class, expected) in [
+        ("page", "```css\n@apply mx-auto w-full;\n```\n"),
+        ("hidden", "```css\ndisplay: none;\ntop: 0;\n```\n"),
+        ("twice", "```css\ntop: 0;\nleft: 0;\n```\n"),
+        ("tab", "```css\ntab-size: 4;\n```\n"),
+        ("touch", "```css\ntop: 0;\n&:hover { left: 0; right: 0; }\n```\n"),
+        (
+            "flex",
+            "```css\ndisplay: flex;\n```\napp.css\n```scss\n.dark .flex { color: red }\n```\n",
+        ),
+    ] {
+        let source = format!("<p class=\"/*|*/{class}\"></p>\n");
+        let project = Project::new(&[PACKAGE, theme, ("a.html", &source)]);
+        let response: lsproto::HoverResponse = project.typed(Method::TEXT_DOCUMENT_HOVER, "");
+        project.close();
+        let found = response.hover.and_then(|hover| hover.contents.markup_content);
+        assert_eq!(found.map(|content| content.value).as_deref(), Some(expected), "{class}");
+    }
 }
 
 #[test]
@@ -246,9 +308,9 @@ fn changes_on_disk() {
 
 #[test]
 fn completion_with_a_prefix() {
-    let theme = ("app.css", "@import \"tailwindcss\" prefix(tw);\n");
-    for (typed, expected, missing) in [("t", "tw:", "text-"), ("tw:fl", "tw:flex-row", "flex-row")]
-    {
+    let theme =
+        ("app.css", "@import \"tailwindcss\" prefix(tw);\n@source not inline(\"tw:flex\");\n");
+    for (typed, expected, missing) in [("t", "tw:", "text-"), ("tw:fl", "tw:flex-row", "tw:flex")] {
         let source = format!("<p class=\"{typed}/*|*/\"></p>\n");
         let found = complete(&[PACKAGE, theme, ("a.html", &source)]);
         let has = |name: &str| found.iter().any(|(own, _)| own == name);
@@ -319,13 +381,22 @@ fn unusual_text() {
 fn css_of_the_project() {
     let theme = (
         "app.css",
-        "@import \"tailwindcss\";\n@theme { --shadow: 0 0 8px red; --breakpoint-*: initial; --breakpoint-md: 48rem }\n",
+        "@import \"tailwindcss\";\n@theme { --shadow: 0 0 8px red; --breakpoint-*: initial; --breakpoint-md: 48rem; --size-sm: 1rem; --size-lg: 2rem }\n\
+         @source not inline(\"flex\");\n.flex { display: grid }\n\
+         @utility cell-* { & > * { order: --value(integer); z-index: --modifier(integer); } }\n\
+         @utility slide-* { & > * { left: calc(--value(ratio) * 100%); left: --spacing(--value(number)); } }\n\
+         @utility panel-* { width: --value(--size-*); height: --modifier(--size-*); }\n",
     );
     for (class, expected, other) in [
         ("shadow", "0 0 8px var(--tw-shadow-color, red)", "3px"),
         ("container", "@media (width >= 48rem) { max-width: 48rem; }", "40rem"),
+        ("flex", "display: grid", "display: flex"),
+        ("cell-2", "order: 2;", "z-index"),
+        ("cell-2/3", "z-index: 3;", "--modifier"),
+        ("slide-1/2", "1 / 2 * 100%", "0.25rem"),
         ("drop-shadow", ") drop-shadow(", "none"),
         ("p-4!", "padding: 1rem !important;", "1rem;"),
+        ("cell-2!", "order: 2 !important;", "order: 2;"),
     ] {
         let source = format!("<p class=\"/*|*/{class}\"></p>\n");
         let project = Project::new(&[PACKAGE, theme, ("a.html", &source)]);
@@ -336,9 +407,7 @@ fn css_of_the_project() {
         assert!(text.contains(expected) && !text.contains(other), "{class}: {text}");
     }
     for (typed, expected, missing) in [
-        ("shado", "shadow", "p-4"),
-        ("bg-red-500/5", "bg-red-500/50", "bg-red-500/95"),
-        ("text-sm/ti", "text-sm/tight", "text-sm/loose"),
+        ("panel-sm/l", "panel-sm/lg", "panel-sm/loose"),
         ("group-", "group-last:", "group-md:"),
         ("", "md:", "lg:"),
         ("ma", "max-md:", "max-lg:"),
