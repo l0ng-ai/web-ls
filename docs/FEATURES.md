@@ -19,6 +19,8 @@ When the editor closes the input, sends `exit`, or ends the server with a signal
 
 Status: supported. The TypeScript language server of tsrs answers for scripts and for JSX: types, completion, automatic imports, definitions, references, rename and refactorings. `web-ls` connects `className` with stylesheets, CSS Modules and Tailwind CSS, and links with the routes of Next.js (below) ([tests](../crates/web_ls/tests/integration/react_test.rs)). Not supported, as in TypeScript 7: functions of JavaScript that are used as classes (`this.own = 1` in `function A() {}`).
 
+web-ls also infers the types of parameters from how they are used, converts arrow functions to named and anonymous functions, converts parameters to one object in every call and combines overloads into one signature (tests: [fix](../crates/web_ls/tests/integration/quick_fix_test.rs), [refactorings](../crates/web_ls/tests/integration/refactor_test.rs)).
+
 ## Vue, Svelte and Astro components
 
 Status: partial.

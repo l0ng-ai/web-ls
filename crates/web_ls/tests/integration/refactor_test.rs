@@ -1,4 +1,4 @@
-use tsrs_lsproto::Method;
+use tsrs_lsproto::{Json, Method};
 
 use crate::harness::Project;
 
@@ -170,6 +170,12 @@ fn extract_function() {
                 "class A {\n  n = 1;\n  m() {\n    this.extracted();\n  }\n\n  private extracted() {\n    log(this.n);\n  }\n}\n",
             ),
         ),
+        (
+            "function f() {\n  if (a) {\n    /*<*/log(\"b\\\n      c\");/*>*/\n  }\n}\n",
+            Some(
+                "function f() {\n  if (a) {\n    extracted();\n  }\n}\n\nfunction extracted() {\n  log(\"b\\\n      c\");\n}\n",
+            ),
+        ),
         // Control flow or types that a call cannot express.
         ("function f(a: number) {\n  /*<*/if (a) return 1;/*>*/\n  return 2;\n}\n", None),
         ("for (;;) {\n  /*<*/break;/*>*/\n}\n", None),
@@ -224,6 +230,11 @@ fn conversions() {
             Some("f((a) => { return a; });\n"),
         ),
         ("Convert to arrow", "f(func/*|*/tion () { return this; });\n", None),
+        (
+            "Convert to arrow",
+            "f(func/*|*/tion () { return import.meta; });\n",
+            Some("f(() => { return import.meta; });\n"),
+        ),
         ("Convert to arrow", "f(func/*|*/tion* () {});\n", None),
         ("Add braces", "i/*|*/f (a) b();\n", Some("if (a) {\n  b();\n}\n")),
     ] {
@@ -263,6 +274,14 @@ fn remove_parameter_updates_calls() {
         "function f(unu/*|*/sed: number) {}\nf(g());\n",
         "function f(unu/*|*/sed: number) {}\n[1].forEach(f);\n",
         "function f(unu/*|*/sed: number) {}\nf(...args);\n",
+        "class A { m = (unu/*|*/sed: number) => 1; }\nclass B { m = (a: number) => a; }\nfunction run(either: A | B) { either.m(1); }\n",
+        "@C({ host: { '(a)': 'm(1)' } })\nclass A { m = (unu/*|*/sed: number) => 1; }\n",
+        "const A = class { constructor(unu/*|*/sed: number) {} };\nnew A(1);\n",
+        "class A { static a = new this(1); constructor(unu/*|*/sed: number) {} }\nnew A(1);\n",
+        "class A { constructor(unu/*|*/sed: number) {} }\nclass B extends A {}\nconst Make = B;\nnew Make(1);\n",
+        "class A { constructor(unu/*|*/sed: number) {} }\nclass X { constructor(x: number) {} }\nclass B extends A { constructor() { super(1); class Y extends X { constructor() { super(3); } } } }\n",
+        "class A { m(unu/*|*/sed: number) {} }\nclass B { m(a: number) {} }\nfunction run(either: A | B) { either.m(1); }\n",
+        "export function f(unu/*|*/sed: number) {}\nconst { f: g } = require('./a');\nconst own = require('./a').f(1);\n",
     ] {
         assert_eq!(
             refactor("a.ts", source, "refactor.rewrite", "Remove parameter"),
@@ -900,8 +919,14 @@ fn before_and_after(source: &str, earlier: &str, kind: &str, selected: &str) -> 
             project.code_actions("refactor.extract", "[]");
         }
         project.select(selected);
+        let mut problems = "[]".to_string();
+        if kind == "quickfix" {
+            let report: tsrs_lsproto::RelatedFullDocumentDiagnosticReport =
+                project.typed(Method::TEXT_DOCUMENT_DIAGNOSTIC, "");
+            problems = tsrs_core::json::marshal(&report.items.to_json()).unwrap();
+        }
         let actions: Vec<(String, Vec<(String, String)>)> = project
-            .code_actions(kind, "[]")
+            .code_actions(kind, &problems)
             .into_iter()
             .map(|action| (action.title, project.apply(action.edit.unwrap())))
             .collect();
@@ -950,5 +975,789 @@ fn earlier_requests_change_no_type() {
     ] {
         let [before, after] = before_and_after(source, earlier, "refactor.extract", selected);
         assert_eq!(before, after, "{source}");
+    }
+}
+
+#[test]
+fn earlier_requests_change_no_type_of_parameters() {
+    let cycle = "const a = h((e) => a * e, 1);\n\
+        function h<T>(c: (e: T) => T, d: T) { return [c(d), d]; }\n";
+    for (kind, source, selected) in [
+        ("quickfix", "function f(q) { }\nf(() => a);\n", "q) {"),
+        ("refactor.rewrite", "function f(x = a) { x; }\n", "x = a"),
+        (
+            "refactor.rewrite",
+            "function f(b: string): any;\nfunction f(c: number): any;\n\
+            function f(...args) { return a; }\n",
+            "f(b",
+        ),
+    ] {
+        let [before, after] =
+            before_and_after(&format!("{cycle}{source}"), "a * e", kind, selected);
+        assert_eq!(before, after, "{source}");
+    }
+}
+#[test]
+fn arrow_to_named_function() {
+    for (source, expected) in [
+        (
+            "const /*|*/f = (a: number) => a * 2;\n",
+            Some("function f(a: number) {\n  return a * 2;\n}\n"),
+        ),
+        (
+            "const f = (a: number) /*|*/=> a * 2;\n",
+            Some("function f(a: number) {\n  return a * 2;\n}\n"),
+        ),
+        (
+            "const /*|*/f = (a: number): string => {\n  // why\n  return \"\" + a;\n};\n",
+            Some("function f(a: number): string {\n  // why\n  return \"\" + a;\n}\n"),
+        ),
+        ("const /*|*/f = a => a;\n", Some("function f(a) {\n  return a;\n}\n")),
+        ("const /*|*/f = () => ({ a: 1 });\n", Some("function f() {\n  return ({ a: 1 });\n}\n")),
+        (
+            "const /*|*/f = (a: string[]) =>\n  a\n    .map((x) => x)\n    .join();\n",
+            Some("function f(a: string[]) {\n  return a\n    .map((x) => x)\n    .join();\n}\n"),
+        ),
+        (
+            "const a = 1, /*|*/f = () => a, b = 2;\n",
+            Some("const a = 1, b = 2;\nfunction f() {\n  return a;\n}\n"),
+        ),
+        (
+            "export const a = 1, /*|*/f = () => a;\n",
+            Some("export const a = 1;\nexport function f() {\n  return a;\n}\n"),
+        ),
+        (
+            "function g() {\n  const /*|*/f = (a: number) => a;\n  return f;\n}\n",
+            Some("function g() {\n  function f(a: number) {\n    return a;\n  }\n  return f;\n}\n"),
+        ),
+        (
+            "const /*|*/f = function (a: number) { return a; };\n",
+            Some("function f(a: number) { return a; }\n"),
+        ),
+        (
+            "const /*|*/f = function* (a: number) { yield a; };\n",
+            Some("function* f(a: number) { yield a; }\n"),
+        ),
+        (
+            "const /*|*/f = (a: number) => {\r\n  return a;\r\n};\r\n",
+            Some("function f(a: number) {\r\n  return a;\r\n}\r\n"),
+        ),
+        (
+            "const /*|*/f = (a: number) => /* why */ a;\n",
+            Some("function f(a: number) {\n  /* why */\n  return a;\n}\n"),
+        ),
+        ("const /*|*/f = () => 1\nf()\n", Some("function f() {\n  return 1\n}\nf()\n")),
+        ("f();\nvar /*|*/f = () => 1;\n", Some("f();\nfunction f() {\n  return 1;\n}\n")),
+        (
+            "function g() { var /*|*/f = () => 1; f(); }\n",
+            Some("function g() { function f() {\n  return 1;\n} f(); }\n"),
+        ),
+        (
+            "const /*|*/f = () => \"a\\\nb\"; f();\n",
+            Some("function f() {\n  return \"a\\\nb\";\n} f();\n"),
+        ),
+        // The type of the variable, `this`, a later value or a comment would be lost.
+        ("if (true) { var /*|*/f = () => 1; } f();\n", None),
+        ("const /*|*/f = function /* keep */ inner() { return 0; };\n", None),
+        ("const /*|*/f = () => // note\n{ return 1; };\n", None),
+        ("const /*|*/f = function inner(x: any = inner) { return x; };\nf();\n", None),
+        ("const /*|*/f = () => 1, /* count */ n = 2;\n", None),
+        ("type F = (a: number) => number;\nconst /*|*/f: F = (a) => a;\n", None),
+        ("class A { m() { const /*|*/f = () => this; } }\n", None),
+        ("function g() { const /*|*/f = () => arguments; }\n", None),
+        ("let /*|*/f = () => 1;\nf = () => 2;\n", None),
+        ("const /*|*/f = /* c */ () => 1;\n", None),
+        ("const f = (a: number) => { /*|*/a; };\n", None),
+        ("for (const /*|*/f = () => 1; ;) {}\n", None),
+        ("let /*|*/f = () => 1;\n({ f } = { f: () => 2 });\n", None),
+    ] {
+        assert_eq!(
+            refactor("a.ts", source, "refactor.rewrite", "Convert to named function").as_deref(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn arrow_to_anonymous_function() {
+    for (source, expected) in [
+        (
+            "const f = (a: number) /*|*/=> a * 2;\n",
+            Some("const f = function (a: number) {\n  return a * 2;\n};\n"),
+        ),
+        ("[1].map((/*|*/a) => a * 2);\n", Some("[1].map(function (a) {\n  return a * 2;\n});\n")),
+        (
+            "[1].map(async (/*|*/a) => a * 2);\n",
+            Some("[1].map(async function (a) {\n  return a * 2;\n});\n"),
+        ),
+        ("[1].map(/*|*/a => a);\n", Some("[1].map(function (a) {\n  return a;\n});\n")),
+        (
+            "[1].map((/*|*/a) => ({\n  b: a,\n}));\n",
+            Some("[1].map(function (a) {\n  return ({\n    b: a,\n  });\n});\n"),
+        ),
+        (
+            "[1].map((/*|*/a) => `x\n  ${a}\n`);\n",
+            Some("[1].map(function (a) {\n  return `x\n  ${a}\n`;\n});\n"),
+        ),
+        (
+            "[1].map((/*|*/a) => import.meta.url);\n",
+            Some("[1].map(function (a) {\n  return import.meta.url;\n});\n"),
+        ),
+        (
+            "function g() {\n  return (/*|*/a: number) => a;\n}\n",
+            Some("function g() {\n  return function (a: number) {\n    return a;\n  };\n}\n"),
+        ),
+        (
+            "[1].map((a) /*|*/=> // note\n  a + 1);\n",
+            Some("[1].map(function (a) {\n  // note\n  return a + 1;\n});\n"),
+        ),
+        (
+            "function g(){return(/*|*/x: number)=>x;} g()(5);\n",
+            Some("function g(){return function (x: number) {\n  return x;\n};} g()(5);\n"),
+        ),
+        // A variable gets a named function, and a statement cannot start with one.
+        ("const f = () /*|*/=> // note\n{ return 1; };\n", None),
+        ("const /*|*/f = (a: number) => a * 2;\n", None),
+        ("(/*|*/a: number) => a;\n", None),
+        ("class A { x = 1; m() { [1].map((/*|*/a) => this.x); } }\n", None),
+        ("const f = (a: number) => { /*|*/a; };\n", None),
+    ] {
+        assert_eq!(
+            refactor("a.ts", source, "refactor.rewrite", "Convert to anonymous function")
+                .as_deref(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+const PARAMETER_OBJECT: &str = "Convert parameters to destructured object";
+
+#[test]
+fn parameters_to_object() {
+    for (source, expected) in [
+        (
+            "function f(/*|*/a: number, b: string) { return a + b; }\nf(1, \"x\");\nconst a = 1;\nf(a, \"y\");\n",
+            Some(
+                "function f({ a, b }: { a: number; b: string; }) { return a + b; }\nf({ a: 1, b: \"x\" });\nconst a = 1;\nf({ a, b: \"y\" });\n",
+            ),
+        ),
+        (
+            "function f(/*|*/a: number, b?: string) {}\nf(1);\nf(1, \"x\");\n",
+            Some(
+                "function f({ a, b }: { a: number; b?: string; }) {}\nf({ a: 1 });\nf({ a: 1, b: \"x\" });\n",
+            ),
+        ),
+        (
+            "function f(/*|*/a?: number, b = \"x\") {}\nf();\nf(1);\n",
+            Some(
+                "function f({ a, b = \"x\" }: { a?: number; b?: string; } = {}) {}\nf();\nf({ a: 1 });\n",
+            ),
+        ),
+        (
+            "function f(/*|*/a: number, b = 1, c: number[] = []) {}\nf(1, 2);\n",
+            Some(
+                "function f({ a, b = 1, c = [] }: { a: number; b?: number; c?: number[]; }) {}\nf({ a: 1, b: 2 });\n",
+            ),
+        ),
+        (
+            "function f(/*|*/a = 1, b: string) {}\nf(undefined, \"x\");\n",
+            Some(
+                "function f({ a = 1, b }: { a?: number; b: string; }) {}\nf({ a: undefined, b: \"x\" });\n",
+            ),
+        ),
+        (
+            "function f(/*|*/a: number, b: number): number { return a; }\nf(f(1, 2), f(3, 4));\n",
+            Some(
+                "function f({ a, b }: { a: number; b: number; }): number { return a; }\nf({ a: f({ a: 1, b: 2 }), b: f({ a: 3, b: 4 }) });\n",
+            ),
+        ),
+        (
+            "class A { m(/*|*/a: number, b: string) {} }\nnew A().m(1, \"x\");\n",
+            Some(
+                "class A { m({ a, b }: { a: number; b: string; }) {} }\nnew A().m({ a: 1, b: \"x\" });\n",
+            ),
+        ),
+        (
+            "class A { constructor(/*|*/a: number, b: string) {} }\nnew A(1, \"x\");\nclass B extends A { constructor() { super(2, \"y\"); } }\n",
+            Some(
+                "class A { constructor({ a, b }: { a: number; b: string; }) {} }\nnew A({ a: 1, b: \"x\" });\nclass B extends A { constructor() { super({ a: 2, b: \"y\" }); } }\n",
+            ),
+        ),
+        (
+            "class A { constructor(/*|*/a: number, b: string) {} }\nclass B extends A {}\nnew B(1, \"x\");\n",
+            Some(
+                "class A { constructor({ a, b }: { a: number; b: string; }) {} }\nclass B extends A {}\nnew B({ a: 1, b: \"x\" });\n",
+            ),
+        ),
+        (
+            "const f = (/*|*/a: number, b: string) => a;\nf(1, \"x\");\n",
+            Some("const f = ({ a, b }: { a: number; b: string; }) => a;\nf({ a: 1, b: \"x\" });\n"),
+        ),
+        (
+            "function f(this: void, /*|*/a: number, b: string) {}\nf(1, \"x\");\n",
+            Some(
+                "function f(this: void, { a, b }: { a: number; b: string; }) {}\nf({ a: 1, b: \"x\" });\n",
+            ),
+        ),
+        (
+            "const f = function (/*|*/a: number, b: string) {};\nf(1, \"x\");\n",
+            Some(
+                "const f = function ({ a, b }: { a: number; b: string; }) {};\nf({ a: 1, b: \"x\" });\n",
+            ),
+        ),
+        (
+            "function f(/*|*/a: number, b: string) {}\nf(\n  1,\n  \"x\",\n);\n",
+            Some(
+                "function f({ a, b }: { a: number; b: string; }) {}\nf(\n  { a: 1,\n  b: \"x\" },\n);\n",
+            ),
+        ),
+        (
+            "class A { m(/*|*/a: number, b: string) {} }\ndeclare const a: A | undefined;\na?.m(1, \"x\");\n",
+            Some(
+                "class A { m({ a, b }: { a: number; b: string; }) {} }\ndeclare const a: A | undefined;\na?.m({ a: 1, b: \"x\" });\n",
+            ),
+        ),
+        (
+            "function f(/*|*/a: number, b: string) {\r\n}\r\nf(1, \"x\");\r\n",
+            Some(
+                "function f({ a, b }: { a: number; b: string; }) {\r\n}\r\nf({ a: 1, b: \"x\" });\r\n",
+            ),
+        ),
+        (
+            "const f = function (/*|*/a: number, b: number)",
+            Some("const f = function ({ a, b }: { a: number; b: number; })"),
+        ),
+        (
+            "function f(/*|*/a: number, b: number,) {}\nf(1, 2,);\n",
+            Some("function f({ a, b }: { a: number; b: number; },) {}\nf({ a: 1, b: 2 },);\n"),
+        ),
+        (
+            "class C { sum: number; constructor(/*|*/a: number, b: number) { this.sum = a + b; } static of() { return new this(1, 2); } }\n",
+            Some(
+                "class C { sum: number; constructor({ a, b }: { a: number; b: number; }) { this.sum = a + b; } static of() { return new this({ a: 1, b: 2 }); } }\n",
+            ),
+        ),
+        (
+            "const defaults = { n: 1 }; function run(/*|*/options: typeof defaults, count: number) { return options.n * count; } run(defaults, 2);\n",
+            Some(
+                "const defaults = { n: 1 }; function run({ options, count }: { options: typeof defaults; count: number; }) { return options.n * count; } run({ options: defaults, count: 2 });\n",
+            ),
+        ),
+        // Not every use is a call that can change, or a name would be lost.
+        (
+            "const f = function inner(/*|*/x: number, y: number = inner(1, 2)): number { return x + y; }; f(4);\n",
+            None,
+        ),
+        (
+            "const C = class Inner { sum: number; constructor(/*|*/a: number, b: number) { this.sum = a + b; } }; new C(1, 2).sum;\n",
+            None,
+        ),
+        (
+            "class C { sum: number; constructor(/*|*/a: number, b: number) { this.sum = a + b; } static item: C = new this(1, 2); } C.item.sum;\n",
+            None,
+        ),
+        (
+            "class C { same(/*|*/other: this, n: number) { return other; } } const c = new C(); c.same(c, 1);\n",
+            None,
+        ),
+        ("function run(/*|*/a: number, b: typeof a) { return b; } run(1, 2);\n", None),
+        ("/**\n * /*|*/Doc.\n */\nfunction f(a: number, b: number) {}\nf(1, 2);\n", None),
+        (
+            "function f(/*|*/a: number, b: number = f(0, 1)): number { return a + b; }\nf(2);\n",
+            None,
+        ),
+        (
+            "function f(/*|*/a: number, b: number = arguments.length) { return b; }\nf(1, undefined);\n",
+            None,
+        ),
+        (
+            "function f(/*|*/a: number, b: number) { /* keep */ \"use strict\"; return a + b; }\nf(1, 2);\n",
+            None,
+        ),
+        ("function f(/*|*/a: number, b: string) {}\nconst g = f;\n", None),
+        ("function f(/*|*/a: number, b: number) {}\n[1].forEach(f);\n", None),
+        (
+            "function f(/*|*/a: number, b: number) {}\ndeclare const t: [number, number];\nf(...t);\n",
+            None,
+        ),
+        (
+            "interface I { m(a: number, b: string): void }\nclass A implements I { m(/*|*/a: number, b: string) {} }\n",
+            None,
+        ),
+        ("class A { constructor(/*|*/private a: number, b: string) {} }\nnew A(1, \"x\");\n", None),
+        ("let f = (/*|*/a: number, b: string) => a;\nf(1, \"x\");\n", None),
+        ("[1].map((/*|*/a, b) => a);\n", None),
+        (
+            "function f(\n  /*|*/a: number, // first\n  /* second */ b: string,\n) {}\nf(1 /* one */, /* two */ \"x\");\n",
+            None,
+        ),
+        (
+            "function f(/*|*/a: unknown, b: string): a is string { return typeof a === b; }\nf(1, \"x\");\n",
+            None,
+        ),
+        ("function f(/*|*/a: number, b: typeof a) {}\nf(1, 2);\n", None),
+        (
+            "function f(/*|*/a: number, b: string) { return arguments.length; }\nf(1, \"x\");\n",
+            None,
+        ),
+        ("function f(/*|*/a: number, b: any) {}\n// @ts-ignore\nf(1);\n", None),
+        ("class A { m(/*|*/a: number, b: string) {} }\nnew A()[\"m\"](1, \"x\");\n", None),
+        (
+            "class A { m(/*|*/a: number, b: string) {} }\nclass B extends A { m(a: number, b: string) {} }\nnew B().m(1, \"x\");\n",
+            None,
+        ),
+        ("function f(/*|*/a: number, b: string) {}\ntype P = Parameters<typeof f>;\n", None),
+        ("const key = \"sum\";\nclass C { [key](/*|*/a: number, b: number) {} }\n", None),
+        (
+            "class A { constructor(/*|*/a: number, b: number) {} }\nclass X { constructor(x: number, y: number) {} }\nclass B extends A { constructor() { super(1, 2); class Y extends X { constructor() { super(3, 4); } } } }\n",
+            None,
+        ),
+        (
+            "class A { constructor(/*|*/a: number, b: number) {} }\nclass B extends A {}\nconst Make = B;\nnew Make(1, 2);\n",
+            None,
+        ),
+        (
+            "class A extends B { constructor(/*|*/a: number, b: number) { super(1, 2); } }\nclass B extends A {}\n",
+            Some(
+                "class A extends B { constructor({ a, b }: { a: number; b: number; }) { super({ a: 1, b: 2 }); } }\nclass B extends A {}\n",
+            ),
+        ),
+        (
+            "class A { m(/*|*/a: number, b: number) {} }\nclass B { m(a: number, b: number) {} }\nfunction run(either: A | B) { either.m(3, 1); }\n",
+            None,
+        ),
+    ] {
+        assert_eq!(
+            refactor("a.ts", source, "refactor.rewrite", PARAMETER_OBJECT).as_deref(),
+            expected,
+            "{source}"
+        );
+    }
+    assert_eq!(
+        refactor(
+            "a.js",
+            "function f(/*|*/a, b) {}\nf(1, 2);\n",
+            "refactor.rewrite",
+            PARAMETER_OBJECT
+        ),
+        None
+    );
+}
+
+#[test]
+fn parameters_to_object_in_other_files() {
+    for (files, expected) in [
+        (
+            &[(
+                "a.ts",
+                "function f(/*|*/a: number, ...r: string[]) {}\nf(1);\nf(1, \"a\", \"b\");\n",
+            )] as &[(&str, &str)],
+            Some(&[(
+                "a.ts",
+                "function f({ a, r = [] }: { a: number; r?: string[]; }) {}\nf({ a: 1 });\nf({ a: 1, r: [\"a\", \"b\"] });\n",
+            )] as &[(&str, &str)]),
+        ),
+        (
+            &[
+                ("a.ts", "export function f(/*|*/a: number, b: string) {}\n"),
+                ("b.ts", "import { f } from \"./a\";\nf(1, \"x\");\n"),
+            ] as &[(&str, &str)],
+            Some(&[
+                ("a.ts", "export function f({ a, b }: { a: number; b: string; }) {}\n"),
+                ("b.ts", "import { f } from \"./a\";\nf({ a: 1, b: \"x\" });\n"),
+            ] as &[(&str, &str)]),
+        ),
+        (
+            &[
+                ("a.ts", "export function f(/*|*/a: number, b: string) {}\n"),
+                ("b.ts", "import { f as g } from \"./a\";\ng(1, \"x\");\n"),
+            ] as &[(&str, &str)],
+            Some(&[
+                ("a.ts", "export function f({ a, b }: { a: number; b: string; }) {}\n"),
+                ("b.ts", "import { f as g } from \"./a\";\ng({ a: 1, b: \"x\" });\n"),
+            ] as &[(&str, &str)]),
+        ),
+        (
+            &[
+                ("a.ts", "export function f(/*|*/a: number, b: string) {}\n"),
+                ("b.ts", "import * as n from \"./a\";\nn.f(1, \"x\");\n"),
+            ] as &[(&str, &str)],
+            Some(&[
+                ("a.ts", "export function f({ a, b }: { a: number; b: string; }) {}\n"),
+                ("b.ts", "import * as n from \"./a\";\nn.f({ a: 1, b: \"x\" });\n"),
+            ] as &[(&str, &str)]),
+        ),
+        (
+            &[
+                ("a.ts", "export default function f(/*|*/a: number, b: string) {}\n"),
+                ("b.ts", "import g from \"./a\";\ng(1, \"x\");\n"),
+            ] as &[(&str, &str)],
+            Some(&[
+                ("a.ts", "export default function f({ a, b }: { a: number; b: string; }) {}\n"),
+                ("b.ts", "import g from \"./a\";\ng({ a: 1, b: \"x\" });\n"),
+            ] as &[(&str, &str)]),
+        ),
+        (
+            &[
+                ("a.ts", "function f(/*|*/a: number, b: string) {}\nexport default f;\n"),
+                ("b.ts", "import g from \"./a\";\ng(1, \"x\");\n"),
+            ] as &[(&str, &str)],
+            Some(&[
+                ("a.ts", "function f({ a, b }: { a: number; b: string; }) {}\nexport default f;\n"),
+                ("b.ts", "import g from \"./a\";\ng({ a: 1, b: \"x\" });\n"),
+            ] as &[(&str, &str)]),
+        ),
+        (
+            &[
+                ("a.ts", "function f(/*|*/a: number, b: string) {}\nexport { f as h };\n"),
+                ("b.ts", "import { h } from \"./a\";\nh(1, \"x\");\n"),
+            ] as &[(&str, &str)],
+            Some(&[
+                (
+                    "a.ts",
+                    "function f({ a, b }: { a: number; b: string; }) {}\nexport { f as h };\n",
+                ),
+                ("b.ts", "import { h } from \"./a\";\nh({ a: 1, b: \"x\" });\n"),
+            ] as &[(&str, &str)]),
+        ),
+        (
+            &[
+                ("a.ts", "export function f(/*|*/a: number, b: string) {}\n"),
+                ("b.ts", "export * from \"./a\";\n"),
+                ("c.ts", "import { f } from \"./b\";\nf(1, \"x\");\n"),
+            ] as &[(&str, &str)],
+            Some(&[
+                ("a.ts", "export function f({ a, b }: { a: number; b: string; }) {}\n"),
+                ("c.ts", "import { f } from \"./b\";\nf({ a: 1, b: \"x\" });\n"),
+            ] as &[(&str, &str)]),
+        ),
+        (
+            &[
+                ("a.ts", "export function f(/*|*/a: number, b: string) {}\n"),
+                ("b.js", "import { f } from \"./a\";\nf(1, \"x\");\n"),
+            ] as &[(&str, &str)],
+            Some(&[
+                ("a.ts", "export function f({ a, b }: { a: number; b: string; }) {}\n"),
+                ("b.js", "import { f } from \"./a\";\nf({ a: 1, b: \"x\" });\n"),
+            ] as &[(&str, &str)]),
+        ),
+        (
+            &[
+                ("a.ts", "export function f(/*|*/a: number, b: string) {}\n"),
+                ("b.js", "const { f } = require(\"./a\");\nf(1, \"x\");\n"),
+            ],
+            None,
+        ),
+        (
+            &[
+                ("a.ts", "export function f(/*|*/a: number, b: string) {}\n"),
+                ("b.ts", "const { f } = await import(\"./a\");\nf(1, \"x\");\nexport {};\n"),
+            ],
+            None,
+        ),
+        (
+            &[
+                ("a.ts", "export function f(/*|*/a: number, b: number) { return a + b; }\n"),
+                ("b.js", "const { f } = require (\"./a\");\nf(1, 2);\n"),
+            ],
+            None,
+        ),
+        (
+            &[
+                ("a.ts", "export class A { constructor(/*|*/a: number, b: number) {} }\n"),
+                ("b.js", "const { A } = require(\"./a\");\nnew A(1, 2);\n"),
+            ],
+            None,
+        ),
+        (
+            &[
+                ("a.ts", "export function f(/*|*/a: number, b: number) {}\n"),
+                ("b.js", "const { f: g } = require(\"./a\");\ng(1, 2);\n"),
+            ],
+            None,
+        ),
+        (
+            &[
+                ("a.ts", "export function f(/*|*/a: number, b: number) {}\n"),
+                ("b.js", "const m = require(\"./a\");\nm.f(1, 2);\n"),
+            ],
+            None,
+        ),
+        (
+            &[
+                ("a.ts", "export default function f(/*|*/a: number, b: number) {}\n"),
+                ("b.js", "const g = require(\"./a\").default;\ng(1, 2);\n"),
+            ],
+            None,
+        ),
+        (
+            &[
+                ("a.ts", "function f(/*|*/a: number, b: number) {}\nexport default f;\n"),
+                ("b.js", "const g = require(\"./a\").default;\ng(1, 2);\n"),
+            ],
+            None,
+        ),
+        (
+            &[
+                ("a.ts", "export function sum(/*|*/a: number, b: number) { return a + b; }\n"),
+                (
+                    "b.ts",
+                    "declare function require(path: string): any; const m = require(\"./a\"); m.sum(1, 2); export {};\n",
+                ),
+            ],
+            None,
+        ),
+        (
+            &[
+                ("a.ts", "class A { constructor(/*|*/a: number, b: number) {} }\nexport { A };\n"),
+                ("b.js", "const { A } = require(\"./a\");\nnew A(1, 2);\n"),
+            ],
+            None,
+        ),
+        (
+            &[
+                (
+                    "a.ts",
+                    "function add(/*|*/a: number, b: number) { return a + b; } add(1, 2); export {};\n",
+                ),
+                ("b.js", "const path = require(\"path\"); const menu = { add: true };\n"),
+            ],
+            Some(&[(
+                "a.ts",
+                "function add({ a, b }: { a: number; b: number; }) { return a + b; } add({ a: 1, b: 2 }); export {};\n",
+            )]),
+        ),
+    ] {
+        let mut files = files.to_vec();
+        files.push(("lib.d.ts", "interface Array<T> { length: number; [index: number]: T }\n"));
+        files.push(("tsconfig.json", r#"{"compilerOptions":{"strict":true,"allowJs":true}}"#));
+        let changed = refactor_files(&files, "refactor.rewrite", PARAMETER_OBJECT);
+        assert_eq!(changed, expected.map(owned), "{files:?}");
+    }
+}
+
+#[test]
+fn parameters_to_object_in_template() {
+    let changed = refactor_files(
+        &[
+            ("package.json", r#"{"dependencies":{"@angular/core":"^20.0.0"}}"#),
+            (
+                "node_modules/@angular/core/index.d.ts",
+                "export declare function Component(options: any): (target: any) => any\n",
+            ),
+            ("user.html", "<button (click)=\"save(1, 'x')\">a</button>"),
+            (
+                "user.ts",
+                "import { Component } from '@angular/core'\n@Component({ templateUrl: './user.html' })\nexport class User { save(/*|*/a: number, b: string) {} }\n",
+            ),
+        ],
+        "refactor.rewrite",
+        PARAMETER_OBJECT,
+    );
+    let edited: String = changed.expect("not offered").into_iter().map(|(_, text)| text).collect();
+    assert!(edited.contains("save({ a: 1, b: 'x' })"), "{edited}");
+    assert!(edited.contains("save({ a, b }: { a: number; b: string; })"), "{edited}");
+}
+
+#[test]
+fn parameters_of_what_the_host_calls() {
+    let core = "export declare function Component(options: any): (target: any) => any\n\
+        export declare function HostListener(name: string, values?: string[]): any\n";
+    let import = "import { Component, HostListener as On } from '@angular/core'\n";
+    let method = "export class User { save(/*|*/a: number, b: string) {} }\n";
+    let is_offered = |user: &str, other: &str| {
+        let (user, other) = (format!("{import}{user}"), format!("{import}{other}"));
+        let files = [
+            ("package.json", r#"{"dependencies":{"@angular/core":"^20.0.0"}}"#),
+            ("node_modules/@angular/core/index.d.ts", core),
+            ("user.ts", user.as_str()),
+            ("other.ts", other.as_str()),
+        ];
+        [PARAMETER_OBJECT, "Remove parameter"]
+            .map(|title| refactor_files(&files, "refactor.rewrite", title).is_some())
+    };
+    for (options, expected) in [
+        ("host: { '(click)': 'save(1, \"x\")' }", false),
+        ("host: { '[id]': `a ? save(1, 'x') : ${b}` }", false),
+        ("host: { '(click)': 'saved(1)' }", true),
+        ("template: \"<p class=\\\"a\\\">{{ save(1, 'x') }}</p>\"", false),
+    ] {
+        let user = format!("@Component({{ {options} }})\n{method}");
+        assert_eq!(is_offered(&user, ""), [expected; 2], "{options}");
+    }
+    for (other, expected) in [
+        (
+            "import { User } from './user'\n@Component({ template: '', host: { '(a)': 'save(1, b)' } })\nclass B extends User {}\n",
+            false,
+        ),
+        (
+            "import { User } from './user'\nclass B extends User { @On('a', ['save(1, b)']) c() {} }\n",
+            false,
+        ),
+        (
+            "@Component({ template: '', host: { '(a)': 'save(1, b)' } })\nclass B { save(a: any, b: any) {} }\n",
+            true,
+        ),
+    ] {
+        assert_eq!(is_offered(method, other), [expected; 2], "{other}");
+    }
+}
+
+#[test]
+fn removes_parameter_of_default_export() {
+    for export in [
+        "export default function f(a: number, /*|*/b: number) {}\n",
+        "function f(a: number, /*|*/b: number) {}\nexport default f;\n",
+    ] {
+        let files = [("a.ts", export), ("b.ts", "import g from './a';\ng(1, 2);\n")];
+        let changed =
+            refactor_files(&files, "refactor.rewrite", "Remove parameter").expect("not offered");
+        assert!(changed.iter().any(|(_, text)| text.ends_with("g(1);\n")), "{changed:?}");
+    }
+}
+
+#[test]
+fn overloads_to_one_signature() {
+    for (source, expected) in [
+        (
+            "declare function /*|*/f(a: string): void;\ndeclare function f(a: number, b?: string): void;\n",
+            Some("declare function f(...args: [a: string] | [a: number, b?: string]): void;\n"),
+        ),
+        (
+            "interface I {\n  /*|*/f(a: string): number;\n  f(a: number, b: string): number;\n}\n",
+            Some("interface I {\n  f(...args: [a: string] | [a: number, b: string]): number;\n}\n"),
+        ),
+        (
+            "interface I {\n  (/*|*/a: string): void;\n  (...r: number[]): void;\n}\n",
+            Some("interface I {\n  (...args: [a: string] | [...r: number[]]): void;\n}\n"),
+        ),
+        (
+            "export function /*|*/f(a: string): void;\nexport function f(a: number): void;\nexport function f(...args: any[]): void {\n  console.log(args);\n}\n",
+            Some(
+                "export function f(...args: [a: string] | [a: number]): void {\n  console.log(args);\n}\n",
+            ),
+        ),
+        (
+            "class A {\n  constructor(/*|*/a: string);\n  constructor(a: number);\n  constructor(...args: any[]) {}\n}\n",
+            Some("class A {\n  constructor(...args: [a: string] | [a: number]) {}\n}\n"),
+        ),
+        (
+            "abstract class A {\n  abstract /*|*/m(a: string): void;\n  abstract m(a: number): void;\n}\n",
+            Some(
+                "abstract class A {\n  abstract m(...args: [a: string] | [a: number]): void;\n}\n",
+            ),
+        ),
+        (
+            "declare function /*|*/f(a): void;\ndeclare function f(a: number): void;\n",
+            Some("declare function f(...args: [a: any] | [a: number]): void;\n"),
+        ),
+        (
+            "interface I {\n  /*|*/f(): void;\n  f(a: number): void;\n}\n",
+            Some("interface I {\n  f(...args: [] | [a: number]): void;\n}\n"),
+        ),
+        (
+            "interface I {\n  /** One. */\n  /*|*/f(a: string): void;\n  /** Two. */\n  f(a: number): void;\n}\n",
+            Some(
+                "interface I {\n  /** One. */\n  /** Two. */\n  f(...args: [a: string] | [a: number]): void;\n}\n",
+            ),
+        ),
+        (
+            "interface I {\n  /*|*/f(a: string): void; // one\n  f(a: number): void; // two\n}\n",
+            Some(
+                "interface I {\n  // one\n  f(...args: [a: string] | [a: number]): void; // two\n}\n",
+            ),
+        ),
+        (
+            "interface I {\n  f(a: string): void;\n  f(/*|*/a: number): void;\n}\n",
+            Some("interface I {\n  f(...args: [a: string] | [a: number]): void;\n}\n"),
+        ),
+        (
+            "interface I {\r\n  /*|*/f(a: string): void;\r\n  f(a: number): void;\r\n}\r\n",
+            Some("interface I {\r\n  f(...args: [a: string] | [a: number]): void;\r\n}\r\n"),
+        ),
+        (
+            "function /*|*/f(x: string): void;\nfunction f(x: number): void;\nfunction f(x: any,): void {}\n",
+            Some("function f(...args: [x: string] | [x: number]): void {}\n"),
+        ),
+        (
+            "function /*|*/f(a: string): void;\nfunction f(a: number): void;\nfunction f(\n  a: any,\n): void {}\n",
+            Some("function f(...args: [a: string] | [a: number]): void {}\n"),
+        ),
+        (
+            "declare function /*|*/f(x: string): number; // one\ndeclare function f(x: number): number;\n",
+            Some("// one\ndeclare function f(...args: [x: string] | [x: number]): number;\n"),
+        ),
+        (
+            "interface Q {\n  /*|*/w(a: string): this;\n  w(a: ((q: this) => string) | string[]): this;\n}\n",
+            Some(
+                "interface Q {\n  w(...args: [a: string] | [a: ((q: this) => string) | string[]]): this;\n}\n",
+            ),
+        ),
+        // The body needs its parameters, or the results differ.
+        (
+            "function /*|*/f(x: string): void; function f(x: number): void; function f(x: any): void { \"use strict\"; } f(1);\n",
+            None,
+        ),
+        (
+            "declare function /*|*/f(a: string, b: typeof a): void; declare function f(a: number, b: number): void;\n",
+            None,
+        ),
+        (
+            "declare function /*|*/f(x: string): /* keep units */ number; declare function f(x: number): number;\n",
+            None,
+        ),
+        (
+            "function /*|*/f(x: string): number; function f(x: number): number; function f(x: /* any */ any): number { return 1; }\n",
+            None,
+        ),
+        (
+            "function /*|*/f(a: number): number;\nfunction f(a: number, b: number): number;\nfunction f(a: number, ...args: number[]): number { return args.length; }\nf(1);\n",
+            None,
+        ),
+        (
+            "let n = 0;\nfunction /*|*/f(): void;\nfunction f(x: number): void;\nfunction f(x = ++n): void {}\nf();\n",
+            None,
+        ),
+        (
+            "const args = 7;\nfunction /*|*/f(x: string): number;\nfunction f(x: number): number;\nfunction f(x: any): number { return args; }\nf(1);\n",
+            None,
+        ),
+        (
+            "declare function /*|*/ok(x: unknown): x is string;\ndeclare function ok(x: unknown, n: number): x is string;\n",
+            None,
+        ),
+        (
+            "declare function /*|*/f(/* currency */ x: string): void;\ndeclare function f(x: number): void;\n",
+            None,
+        ),
+        (
+            "function /*|*/f(a: string): void;\nfunction f(a: number): void;\nfunction f(a: any): void {\n  console.log(a);\n}\n",
+            None,
+        ),
+        ("interface I {\n  /*|*/f(a: string): string;\n  f(a: number): number;\n}\n", None),
+        ("interface I {\n  /*|*/f<T>(a: T): void;\n  f(a: number): void;\n}\n", None),
+        ("interface I {\n  /*|*/f(a: string): void;\n}\n", None),
+        ("interface I {\n  /*|*/f({ a }: { a: string }): void;\n  f(a: number): void;\n}\n", None),
+        (
+            "interface I { /*|*/f(a: string): void }\nconst x = 1;\ninterface I { f(a: number): void }\n",
+            None,
+        ),
+        ("interface I {\n  /*|*/f(this: I, a: string): void;\n  f(a: number): void;\n}\n", None),
+        (
+            "declare function /*|*/f(a: (x: string) => void): void;\ndeclare function f(a: (x: number) => void): void;\nf(x => x);\n",
+            None,
+        ),
+        (
+            "declare function f(a: string): void;\nfunction g(a: string): void;\nfunction g(a: number): void;\nfunction g(a: any): void { /*|*/a; }\n",
+            None,
+        ),
+    ] {
+        assert_eq!(
+            refactor("a.ts", source, "refactor.rewrite", "Convert overload list").as_deref(),
+            expected,
+            "{source}"
+        );
     }
 }

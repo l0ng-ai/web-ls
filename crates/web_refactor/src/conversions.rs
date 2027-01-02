@@ -4,6 +4,7 @@ use tsrs_ast::{self as ast, Kind, Node};
 use tsrs_core::P;
 use tsrs_lsproto::CodeActionKind;
 
+use crate::arrow_functions::{to_anonymous_function, to_named_function};
 use crate::{
     Edit, Refactoring, Selection, end_of, indentation_at, indentation_unit, is_operand,
     new_line_of, start_of, text_of, walk,
@@ -17,6 +18,8 @@ pub fn conversions(selection: &Selection) -> Vec<Refactoring> {
         flip_if(selection, token),
         to_arrow(selection, token),
         add_braces(selection, token),
+        to_named_function(selection, token),
+        to_anonymous_function(selection, token),
     ]
     .into_iter()
     .flatten()
@@ -24,7 +27,7 @@ pub fn conversions(selection: &Selection) -> Vec<Refactoring> {
     .collect()
 }
 
-type Conversion = Option<(&'static str, Vec<Edit>)>;
+pub type Conversion = Option<(&'static str, Vec<Edit>)>;
 
 /// `() => a` and `() => { return a; }`, with the cursor on the arrow.
 fn arrow_body(selection: &Selection, token: P<Node>) -> Conversion {
@@ -204,16 +207,9 @@ fn to_arrow(selection: &Selection, token: P<Node>) -> Conversion {
         return None;
     }
     let after = &head[keyword + 8..];
-    // Nested functions count, too: telling whose `this` it is would not allow much more.
-    let mut uses_own_scope = false;
-    walk(function, &mut |node| {
-        uses_own_scope |=
-            matches!(node.kind(), Kind::ThisKeyword | Kind::SuperKeyword | Kind::MetaProperty)
-                || node.kind() == Kind::Identifier && matches!(node.text(), "arguments" | "this");
-    });
     // A generator has no arrow form, and only a function can be constructed.
     if after.trim_start().starts_with('*')
-        || uses_own_scope
+        || uses_own_scope(function)
         || function.parent().is_some_and(|parent| parent.kind() == Kind::NewExpression)
     {
         return None;
@@ -226,6 +222,19 @@ fn to_arrow(selection: &Selection, token: P<Node>) -> Conversion {
         arrow = format!("({arrow})");
     }
     Some(("Convert to arrow function", vec![Edit::replace(start, end_of(function), arrow)]))
+}
+
+/// Whether the function has `this`, `arguments` and the like in it.
+pub fn uses_own_scope(function: P<Node>) -> bool {
+    // Nested functions count, too: telling whose `this` it is would not allow much more.
+    let mut found = false;
+    walk(function, &mut |node| {
+        found |= matches!(node.kind(), Kind::ThisKeyword | Kind::SuperKeyword)
+            || (node.kind() == Kind::MetaProperty
+                && node.name().is_some_and(|name| name.text() == "target"))
+            || node.kind() == Kind::Identifier && matches!(node.text(), "arguments" | "this");
+    });
+    found
 }
 
 /// `if (a) b();` -> `if (a) { b(); }`, with the cursor on the keyword.

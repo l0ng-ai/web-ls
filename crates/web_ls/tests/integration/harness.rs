@@ -280,6 +280,12 @@ impl Project {
         self.end = self.start;
     }
 
+    /// Sends the next requests for another file.
+    pub fn switch_to(&mut self, name: &str) {
+        self.path = format!("/p/{name}");
+        (self.start, self.end) = (0, 0);
+    }
+
     /// Selects the first `part` of the file.
     pub fn select(&mut self, part: &str) {
         self.start = self.text(&self.path).find(part).expect("the file has no such part");

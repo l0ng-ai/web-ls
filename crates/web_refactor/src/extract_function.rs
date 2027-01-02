@@ -584,14 +584,15 @@ fn is_reassigned_after(selection: &Selection, symbol: P<Symbol>, end: u32) -> bo
 }
 
 /// Moves the lines after the first from one indentation to another. Lines inside template strings keep theirs.
-fn reindent(text: &str, from: &str, to: &str, selection: &Selection) -> String {
+pub fn reindent(text: &str, from: &str, to: &str, selection: &Selection) -> String {
     let mut protected: FxHashSet<usize> = FxHashSet::default();
     let file = selection.file;
     let base = text.as_ptr().addr() - file.text().as_ptr().addr();
     walk(file.as_node(), &mut |node| {
         if matches!(
             node.kind(),
-            Kind::NoSubstitutionTemplateLiteral
+            Kind::StringLiteral
+                | Kind::NoSubstitutionTemplateLiteral
                 | Kind::TemplateHead
                 | Kind::TemplateMiddle
                 | Kind::TemplateTail

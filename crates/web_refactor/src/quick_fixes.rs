@@ -90,6 +90,8 @@ impl Problem<'_> {
             4114 | 4116 => fixes.extend(self.add_override()),
             4112 | 4113 => fixes.extend(self.remove_override()),
             2588 => fixes.extend(self.const_to_let()),
+            // Parameters without a type, also as a hint where that is allowed.
+            7006 | 7019 | 7044 | 7047 => fixes.extend(self.infer_parameter_types()),
             7027 => fixes
                 .push(("Remove unreachable code".to_string(), vec![Edit::delete(self.lines())])),
             7028 => fixes.extend(self.remove_label()),

@@ -3,6 +3,7 @@
 //! A refactoring is offered only if it keeps the program's meaning as far as the tree and the checker can tell;
 //! otherwise it is left out rather than offered with a warning.
 
+mod arrow_functions;
 mod conversions;
 mod extract_function;
 mod extract_variable;
@@ -11,10 +12,13 @@ mod members;
 mod modules;
 mod move_to_file;
 mod narrowing;
+mod overloads;
+mod parameter_object;
 mod properties;
 mod quick_fixes;
 mod signature;
 mod types;
+mod usage;
 
 use std::ops::DerefMut;
 
@@ -170,7 +174,9 @@ pub fn code_actions(
         found.extend(types::to_optional_chain(&selection));
         found.extend(types::infer_return_type(&selection));
         found.extend(types::generate_accessors(&selection));
+        found.extend(overloads::combine_overloads(&selection));
         if is_explicit {
+            found.extend(parameter_object::parameters_to_object(&selection));
             found.extend(signature::delete_unused(&selection));
             found.extend(signature::remove_parameter(&selection));
             found.extend(modules::convert_import(&selection));
