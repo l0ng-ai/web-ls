@@ -365,6 +365,24 @@ fn names_in_messages() {
     ] {
         assert!(run(script, &html).unwrap_err().contains("in a message"));
     }
+    for (value, is_named) in [
+        ("this.count", true),
+        ("this . count", true),
+        ("this['count']", true),
+        ("count-1", true),
+        ("-this.count", true),
+        ("total === '{' ? count : 0", true),
+        ("total.count", false),
+        ("total.this.count", false),
+    ] {
+        let html = format!("{{{value}, plural, other {{more}}}}\n");
+        let changed = run("co/*|*/unt = 1; total: any", &html);
+        let is_refused = changed.as_ref().is_err_and(|error| error.contains("in a message"));
+        assert_eq!(is_refused, is_named, "{value}: {changed:?}");
+    }
+    // The member, and not the variable of the template.
+    let html = "@let co/*|*/unt = 2;\n{{ count }} {this.count, plural, other {more}}\n";
+    assert_eq!(run("count = 1", html).unwrap().len(), 2);
     assert_eq!(
         run("count = 1; to/*|*/tal = 2", "{count, plural, other {{{total}}}}\n").unwrap(),
         [
@@ -914,6 +932,33 @@ fn members_in_the_bindings_of_the_host() {
             "base.ts: export class Base { other = 1 }",
         ]
     );
+}
+
+/// A `-` is a part of `my-count` in HTML and CSS, but an operator in an expression.
+#[test]
+fn members_next_to_a_minus() {
+    let run = |host: &str, arguments: &str, html: &str| {
+        let page = format!(
+            "import {{ Component, HostListener }} from '@angular/core'\n@Component({{ templateUrl: './page.html', host: {{ {host} }} }})\nexport class Page {{\nco/*|*/unt = 1; kind = ''\n@HostListener('click', [{arguments}]) f(...a: any[]) {{}}\n}}\n"
+        );
+        rename(&angular(&[("page.ts", &page), ("page.html", html)]), "total")
+    };
+    assert_eq!(
+        run(
+            "'class': 'my-count', '[class.my-count]': 'count-1', '[id]': '-this.count'",
+            "'-count', 'kind === \"my-count\" ? kind-count : count-kind', '/my-count/.test(kind) && count-1', 'f(...this.count)'",
+            "<p *ngIf=\"count-1 as a\" class=\"my-count\" [class.my-count]=\"-count\">{{ kind-count }}</p>\n"
+        )
+        .unwrap(),
+        [
+            "page.html: <p *ngIf=\"total-1 as a\" class=\"my-count\" [class.my-count]=\"-total\">{{ kind-total }}</p>",
+            "page.ts: @Component({ templateUrl: './page.html', host: { 'class': 'my-count', '[class.my-count]': 'total-1', '[id]': '-this.total' } })",
+            "page.ts: @HostListener('click', ['-total', 'kind === \"my-count\" ? kind-total : total-kind', '/my-count/.test(kind) && total-1', 'f(...this.total)']) f(...a: any[]) {}",
+            "page.ts: total = 1; kind = ''",
+        ]
+    );
+    let refused = run("'[id]': 'count-1' + ''", "", "").unwrap_err();
+    assert!(refused.contains("host bindings of Page"), "{refused}");
 }
 
 #[test]

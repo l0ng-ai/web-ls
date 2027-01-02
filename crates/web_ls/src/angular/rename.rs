@@ -157,7 +157,7 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '-' | '_' | '$')
 }
 
-/// Where the text has the name as a whole word.
+/// Where a selector or markup has the name as a whole word. In an expression `a-b` is two: `identifiers`.
 fn words<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
     text.match_indices(name).map(|(at, _)| at).filter(move |at| {
         !text[..*at].ends_with(is_word) && !text[at + name.len()..].starts_with(is_word)
@@ -459,7 +459,7 @@ fn in_message(text: &str, name: &str) -> bool {
         let rest = kinds.iter().find_map(|own| kind.strip_prefix(own));
         rest.is_some_and(|rest| rest.trim_start().starts_with(',')) && {
             let value = &text[text[..at].rfind('{').map_or(at, |open| open + 1)..at];
-            words(value, name).any(|at| !value[..at].ends_with('.'))
+            identifiers(value, name).any(|at| !value[..at].ends_with('.'))
         }
     })
 }
@@ -490,7 +490,9 @@ fn members_in(code: &str, name: &str) -> Vec<(usize, bool)> {
                 .filter(|object| !object.ends_with(".."))
                 .map(|object| object.trim_end_matches('?'));
             let is_other = object.is_some_and(|object| {
-                !object.ends_with("this") || object.trim_end_matches("this").ends_with(is_word)
+                object
+                    .strip_suffix("this")
+                    .is_none_or(|before| before.ends_with(|c| is_word(c) && c != '-'))
             });
             let is_pipe = before.ends_with('|') && !before.ends_with("||");
             let is_in_object = open.last() == Some(&'{') && before.ends_with(['{', ',']);
@@ -1727,7 +1729,9 @@ impl Workspace {
         let templates: Vec<Document> = self
             .templates_with(name)
             .into_iter()
-            .filter(|own| in_message(&own.text, name))
+            .filter(|own| {
+                in_message(&own.text, name) || in_message(&own.text, &format!("this.{name}"))
+            })
             .collect();
         if templates.is_empty() {
             return Ok(());
