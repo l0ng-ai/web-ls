@@ -260,6 +260,9 @@ pub struct MappedResult {
     pub virtual_extension: String,
     pub mappings: Option<P<SpanMap>>,
     pub diagnostic_directives: Vec<ast::MappedDiagnosticDirective>,
+    /// tsrs-only, for embedded code: declarations of the file around it, each with the name that the text has for it.
+    /// They need not be exported, and can be in a function.
+    pub declarations: Vec<(String, P<ast::Node>)>,
 }
 
 // Request carries the inputs for transforming one content-mapped source file.

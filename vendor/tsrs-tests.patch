@@ -12,7 +12,7 @@ index f9c95f06..7bfd9958 100644
  {"name":"rootDirs","symlinks":[],"results":[{"from":"/project/src/views/view.ts","to":"/project/generated/views/template.ts","ending":"","mode":0,"pref":"","specifiers":["./template"],"kind":4},{"from":"/project/generated/views/template.ts","to":"/project/src/views/view.ts","ending":"","mode":0,"pref":"","specifiers":["./view"],"kind":4}]}
  {"name":"node_modules-nodenext","symlinks":[],"results":[{"from":"/project/src/main.ts","to":"/project/node_modules/plain/lib/index.d.ts","ending":"","mode":0,"pref":"","specifiers":["plain"],"kind":0},{"from":"/project/src/main.ts","to":"/project/node_modules/plain/lib/extra.d.ts","ending":"","mode":0,"pref":"","specifiers":["plain/lib/extra.js"],"kind":1},{"from":"/project/src/main.ts","to":"/project/node_modules/exp/dist/index.d.ts","ending":"","mode":0,"pref":"","specifiers":["exp"],"kind":0},{"from":"/project/src/main.ts","to":"/project/node_modules/exp/dist/sub.d.mts","ending":"","mode":0,"pref":"","specifiers":["exp/sub"],"kind":0},{"from":"/project/src/main.ts","to":"/project/node_modules/exp/dist/sub.d.cts","ending":"","mode":0,"pref":"","specifiers":["exp/sub"],"kind":1},{"from":"/project/src/main.ts","to":"/project/node_modules/exp/dist/features/one.d.ts","ending":"","mode":0,"pref":"","specifiers":["exp/features/one"],"kind":0},{"from":"/project/src/main.ts","to":"/project/node_modules/exp/dist/private.d.ts","ending":"","mode":0,"pref":"","specifiers":["../node_modules/exp/dist/private.js"],"kind":4},{"from":"/project/src/main.ts","to":"/project/node_modules/@types/lodash/index.d.ts","ending":"","mode":0,"pref":"","specifiers":["lodash"],"kind":0},{"from":"/project/src/main.ts","to":"/project/node_modules/@types/lodash/fp.d.ts","ending":"","mode":0,"pref":"","specifiers":["lodash/fp.js"],"kind":1},{"from":"/project/src/main.ts","to":"/project/node_modules/@scope/tool/out/main.d.ts","ending":"","mode":0,"pref":"","specifiers":["@scope/tool"],"kind":0},{"from":"/project/src/main.ts","to":"/project/node_modules/@scope/tool/out/helpers/index.d.ts","ending":"","mode":0,"pref":"","specifiers":["@scope/tool/out/helpers/index.js"],"kind":1},{"from":"/project/src/main.ts","to":"/project/node_modules/tv/ts/index.d.ts","ending":"","mode":0,"pref":"","specifiers":["tv"],"kind":0},{"from":"/project/src/main.ts","to":"/project/node_modules/tv/ts/more.d.ts","ending":"","mode":0,"pref":"","specifiers":["tv/more.js"],"kind":1},{"from":"/project/src/main.ts","to":"/project/node_modules/noPkgJson/index.d.ts","ending":"","mode":0,"pref":"","specifiers":["noPkgJson"],"kind":1},{"from":"/project/src/main.ts","to":"/project/node_modules/noPkgJson/other.d.ts","ending":"","mode":0,"pref":"","specifiers":["noPkgJson/other.js"],"kind":1},{"from":"/project/src/main.ts","to":"/project/node_modules/exp/dist/index.d.ts","ending":"","mode":1,"pref":"","specifiers":["exp"],"kind":1}]}
 diff --git a/crates/tsrs_compiler/tests/integration/contentmapper_test.rs b/crates/tsrs_compiler/tests/integration/contentmapper_test.rs
-index 969ecf4..ed45484 100644
+index 969ecf4..cd25c7a 100644
 --- a/crates/tsrs_compiler/tests/integration/contentmapper_test.rs
 +++ b/crates/tsrs_compiler/tests/integration/contentmapper_test.rs
 @@ -131,6 +131,7 @@ fn new_content_mapper_program_with_output_extensions(
@@ -31,7 +31,15 @@ index 969ecf4..ed45484 100644
              package: "vue".to_string(),
              extensions: vec![".vue".to_string()],
              ..Default::default()
-@@ -1060,6 +1062,7 @@ fn include_mapper(
+@@ -730,6 +732,7 @@ fn supplemental_host() -> Arc<dyn contentmapper::Project> {
+                 virtual_extension: ".mts".to_string(),
+                 mappings: Some(tsrs_spanmap::new(&[])),
+                 diagnostic_directives: Vec::new(),
++                declarations: Vec::new(),
+             }],
+             ..result("export {};", ".ts", tsrs_spanmap::new(&[]))
+         })
+@@ -1060,6 +1063,7 @@ fn include_mapper(
  ) -> Mapper {
      Mapper {
          definition: Definition {

@@ -1,4 +1,4 @@
-use tsrs_ast::{ContentMapperSourceFileInfo, SourceFile, SourceFileParseOptions};
+use tsrs_ast::{ContentMapperSourceFileInfo, SourceFile, SourceFileParseOptions, get_locals};
 use tsrs_core::{P, alloc_slice, alloc_str, get_script_kind_from_file_name, tspath};
 use tsrs_parser::parse_source_file_owned;
 use tsrs_tsoptions::{Mapper, is_supported_virtual_extension};
@@ -146,7 +146,7 @@ pub fn parse_result(
 }
 
 /// Adds the files that `embedded` made from a part of an ordinary source file (builtin.rs). `file` was parsed with
-/// `parse_options` and is not published yet. (tsrs-only)
+/// `parse_options` and bound, and is not published yet. (tsrs-only)
 pub fn attach_embedded(
     file: P<SourceFile>,
     parse_options: &SourceFileParseOptions,
@@ -168,6 +168,12 @@ pub fn attach_embedded(
         options.path = tspath::Path::new(format!("{}{suffix}", &*parse_options.path));
         let script_kind = get_script_kind_from_file_name(&options.file_name);
         let part = parse_source_file_owned(options, result.text, script_kind);
+        // The binder adds the names that the text declares.
+        for (name, declaration) in &result.declarations {
+            if let Some(symbol) = declaration.symbol() {
+                get_locals(part.as_node()).set(alloc_str(name), symbol);
+            }
+        }
         part.set_content_mapper_info(ContentMapperSourceFileInfo {
             content_mapper: EMBEDDED_MAPPER,
             transform_identity: "",

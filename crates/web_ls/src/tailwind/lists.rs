@@ -168,7 +168,7 @@ fn without<'t>(text: &'t str, open: &str, close: &str) -> Cow<'t, str> {
 }
 
 /// A script or stylesheet without its comments.
-fn without_comments(text: &str, is_script: bool) -> Cow<'_, str> {
+pub fn without_comments(text: &str, is_script: bool) -> Cow<'_, str> {
     let mut result = Cow::Borrowed(text);
     if memmem::find(text.as_bytes(), b"//").is_none()
         && memmem::find(text.as_bytes(), b"/*").is_none()

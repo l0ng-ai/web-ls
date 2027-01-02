@@ -117,59 +117,64 @@ pub fn generate(file_name: &str, source: &str) -> Output {
     let base = &*tspath::get_base_file_name(file_name);
     let module = base.strip_suffix(".html").unwrap_or(base);
     let class = capitalize(&camelize(&module.replace('.', "-")));
-    translate(
-        file_name,
-        source,
-        0,
-        module,
-        &[&class, &format!("{class}Component"), "default"],
-        Some(file_name),
-    )
+    let interface = angular_types::template_interface(file_name);
+    let mut code = format!("declare global {{ interface {interface} {{}} }}\n");
+    // NodeNext ESM requires the runtime extension even in a type query.
+    let module = quoted(&format!("./{module}.js"));
+    let _ =
+        write!(code, "type __VLS_Module = typeof import({module});\ndeclare const __VLS_Class: ");
+    for owner in ["own", "other"] {
+        let _ = write!(code, "{interface} extends {{ {owner}: infer C }} ? __VLS_ClassOf<C> : ");
+    }
+    code.push_str("string extends keyof __VLS_Module ? any : ");
+    for name in [&class, &format!("{class}Component"), "default"] {
+        let name = quoted(name);
+        let _ = write!(code, "__VLS_Module extends {{ {name}: infer C }} ? __VLS_ClassOf<C> : ");
+    }
+    code.push_str("any;\n");
+    translate(file_name, source, 0, false, |class| class.push(&code))
 }
 
-/// Translates the templates written in `@Component({ template: `...` })`, for exported classes.
-pub fn inline(file: P<SourceFile>) -> Vec<Output> {
+/// Translates the templates written in `@Component({ template: `...` })`. Each comes with the classes that it names:
+/// another module could not import one that is not exported, or that is in a function.
+pub fn inline(file: P<SourceFile>) -> Vec<(Output, Vec<(String, P<SyntaxNode>)>)> {
     let source = file.text();
-    let base = &*tspath::get_base_file_name(file.file_name());
-    let Some(module) = base.strip_suffix(".ts") else {
-        return Vec::new();
-    };
     if file.is_declaration_file()
+        || file.file_name().strip_suffix(".ts").is_none()
         || memchr::memmem::find(source.as_bytes(), b"@Component").is_none()
     {
         return Vec::new();
     }
-    inline_templates(file)
-        .into_iter()
-        .map(|(class, template)| {
-            translate(
-                file.file_name(),
-                &source[..template.end],
-                template.start,
-                module,
-                &[class],
-                None,
-            )
-        })
-        .collect()
+    let classes = angular_types::classes(file);
+    let templates = inline_templates(file).into_iter();
+    let translated = templates.map(|(class, template)| {
+        let own = angular_types::own_classes(file, class, &classes);
+        let output = translate(
+            file.file_name(),
+            &source[..template.end],
+            template.start,
+            !own.is_empty(),
+            |code| {
+                if !own.is_empty() {
+                    angular_types::push_own(code, file, &own);
+                }
+                code.push("declare const __VLS_Class: __VLS_ClassOf<typeof __VLS_Component>;\n");
+            },
+        );
+        let own = own.into_iter().enumerate();
+        let mut names: Vec<_> = own.map(|(i, class)| (angular_types::own_name(i), class)).collect();
+        names.push(("__VLS_Component".to_string(), class));
+        (output, names)
+    });
+    translated.collect()
 }
 
-/// The names of the classes with a template string that is translated, and where its text is.
-pub fn inline_templates(file: P<SourceFile>) -> Vec<(&'static str, Range<usize>)> {
+/// The classes with a template string that is translated, and where its text is.
+pub fn inline_templates(file: P<SourceFile>) -> Vec<(P<SyntaxNode>, Range<usize>)> {
     let mut result = Vec::new();
-    for class in file.statements().nodes() {
-        if class.kind() != SyntaxKind::ClassDeclaration {
-            continue;
-        }
-        let Some(name) = class.name() else {
-            continue;
-        };
-        let is_default =
-            class.modifier_nodes().iter().any(|node| node.kind() == SyntaxKind::DefaultKeyword);
+    for class in angular_types::classes(file) {
         for template in class.modifier_nodes().iter().filter_map(|&node| template_of(node)) {
             if let Some(span) = plain_text(file, template) {
-                // `export default class` has no other name for other modules.
-                let class = if is_default { "default" } else { name.text() };
                 result.push((class, span.start as usize..span.end as usize));
             }
         }
@@ -196,9 +201,8 @@ pub fn uses_of_context(file: P<SourceFile>, source: &str) -> Vec<(Span, Span)> {
     let templates = if extension.is_some_and(|extension| extension == "html") {
         vec![Span::new(0, source.len())]
     } else {
-        let classes = file.statements().nodes().iter();
+        let classes = angular_types::classes(file).into_iter();
         classes
-            .filter(|class| class.kind() == SyntaxKind::ClassDeclaration)
             .flat_map(|class| class.modifier_nodes())
             .filter_map(|&node| plain_text(file, template_of(node)?))
             .collect()
@@ -311,51 +315,26 @@ fn template_of(decorator: P<SyntaxNode>) -> Option<P<SyntaxNode>> {
         })
 }
 
-/// Translates the template from `start` to the end of `source`. The component is the one that names the file
-/// `template`, or else the first of `classes` that the module exports.
+/// Translates the template from `start` to the end of `source`. `declare` adds `__VLS_Class`, which is the component, and
+/// what `has_own` is about (`angular_types::helpers`).
 fn translate(
     file_name: &str,
     source: &str,
     start: usize,
-    module: &str,
-    classes: &[&str],
-    template: Option<&str>,
+    has_own: bool,
+    declare: impl FnOnce(&mut Code),
 ) -> Output {
     let nodes = Parser { source, pos: start, open: Vec::new() }.parse();
     let mut writer = Writer::new(source);
     writer.code.push(HELPERS);
-    writer.code.push(angular_types::HELPERS);
+    writer.code.push(&angular_types::helpers(has_own));
     for (name, pipe) in PIPES {
         let _ =
             writeln!(writer.code.text, "declare const __VLS_pipe_{name}: __VLS_Pipe<\"{pipe}\">;");
     }
     let helpers = writer.code.text.len();
-    let mut class = String::new();
-    if let Some(template) = template {
-        let interface = angular_types::template_interface(template);
-        let _ = writeln!(writer.code.text, "declare global {{ interface {interface} {{}} }}");
-        for owner in ["own", "other"] {
-            let _ =
-                write!(class, "{interface} extends {{ {owner}: infer C }} ? __VLS_ClassOf<C> : ");
-        }
-    }
-    class.push_str("string extends keyof __VLS_Module ? any : ");
-    for name in classes {
-        let _ = write!(
-            class,
-            "__VLS_Module extends {{ {}: infer C }} ? __VLS_ClassOf<C> : ",
-            quoted(name)
-        );
-    }
-    class.push_str("any");
-    let _ = write!(
-        writer.code.text,
-        "type __VLS_Module = typeof import({});\n\
-         declare const __VLS_Class: {class};\n\
-         abstract class Template extends __VLS_Class {{\n__VLS_template() {{\n",
-        // NodeNext ESM requires the runtime extension even in a type query.
-        quoted(&format!("./{module}.js"))
-    );
+    declare(&mut writer.code);
+    writer.code.push("abstract class Template extends __VLS_Class {\n__VLS_template() {\n");
     writer.view(&nodes);
     let shared = writer.shared.concat();
     writer.code.push(&format!("}}\n}}\n{shared}export {{}};\n"));

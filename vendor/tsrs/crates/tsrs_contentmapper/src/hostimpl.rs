@@ -1606,6 +1606,7 @@ fn decode_mapped_output<'a>(
         virtual_extension: output.extension,
         mappings: Some(mappings),
         diagnostic_directives,
+        declarations: Vec::new(),
     };
     Ok((result, original_positions))
 }

@@ -16,7 +16,7 @@ They add:
 4. `tsrs_contentmapper::BuiltinContentMappers`: mappers that run inside the process
 5. `tsrs_lsp::extension`: the seam `web_ls` plugs into
 6. code embedded in source files, and files they refer to without importing them: these are checked, but not emitted, and need
-   not be in a list of the project
+   not be in a list of the project; embedded code can have names for declarations of the file around it, exported or not
 7. a successful end of `tsrs_lsp`'s server when `exit` follows `shutdown`
 8. the text of the embedded libraries for the client (`workspace/textDocumentContent`)
 9. the requests of the type hierarchy, and formatting, answered by the extension

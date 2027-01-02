@@ -3,7 +3,7 @@ use tsrs_lsproto::{self as lsproto, Method};
 use crate::harness::Project;
 use crate::vue_test::{CONFIG, errors};
 
-const COMMON: &str = "export interface Observable<T> { subscribe(next: (value: T) => void): void }
+pub const COMMON: &str = "export interface Observable<T> { subscribe(next: (value: T) => void): void }
 export declare class AsyncPipe { transform<T>(value: Observable<T> | null | undefined): T | null }
 export declare class DatePipe { transform(value: Date | string | number | null | undefined, format?: string): string | null }
 export declare class KeyValuePipe { transform<K, V>(value: ReadonlyMap<K, V>): { key: K; value: V }[] }
@@ -321,7 +321,7 @@ fn short_file_names() {
     assert!(found.is_empty(), "{found:?}");
 }
 
-const DECLARATIONS: &str = "
+pub const DECLARATIONS: &str = "
 export interface InputSignalWithTransform<T, W> { (): T; __brand: W }
 export interface InputSignal<T> extends InputSignalWithTransform<T, T> {}
 export interface Signal<T> { (): T }

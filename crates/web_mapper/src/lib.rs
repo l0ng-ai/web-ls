@@ -215,7 +215,10 @@ pub fn angular_uses(
 
 /// Translates the templates in the file's Angular components.
 pub fn embedded(file: P<SourceFile>) -> Vec<MappedResult> {
-    angular_types::declarations(file).into_iter().chain(angular::inline(file)).map(mapped).collect()
+    let templates = angular::inline(file).into_iter();
+    let templates =
+        templates.map(|(output, declarations)| MappedResult { declarations, ..mapped(output) });
+    angular_types::declarations(file).map(mapped).into_iter().chain(templates).collect()
 }
 
 fn mapped(output: Output) -> MappedResult {
@@ -224,6 +227,7 @@ fn mapped(output: Output) -> MappedResult {
         diagnostic_directives: diagnostic_directives(&output),
         text: output.code.text,
         virtual_extension: output.extension.to_string(),
+        declarations: Vec::new(),
     }
 }
 

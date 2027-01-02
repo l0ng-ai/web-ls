@@ -17,6 +17,7 @@ use crate::Workspace;
 use crate::document::Document;
 use crate::imports::{Imports, append, imports, quote_of, relative_path};
 use crate::project::{Project, dependencies};
+use crate::tailwind::lists::without_comments;
 
 pub mod rename;
 
@@ -54,6 +55,8 @@ pub struct Declaration {
     /// The `imports` of a component.
     imports: Vec<String>,
     origin: Origin,
+    /// Whether other files can import it.
+    is_exported: bool,
     /// Where it is declared.
     file: Box<str>,
 }
@@ -248,6 +251,7 @@ fn declared_in_types(text: &str, package: &str, file: &str, facts: &mut Facts) {
                 pipe: None,
                 imports: Vec::new(),
                 origin: Origin::Package(package.into()),
+                is_exported: true,
                 file: file.into(),
             }));
         }
@@ -304,6 +308,7 @@ fn pipe(
         pipe: Some(name.to_string()),
         imports: Vec::new(),
         origin,
+        is_exported: true,
         file: file.into(),
     }
 }
@@ -394,6 +399,24 @@ fn class_after(text: &str) -> &str {
     text.split_once("class ").map_or("", |(_, rest)| identifier(rest.trim_start()))
 }
 
+/// Whether a script exports the class after a decorator, there or in a list.
+fn is_exported(text: &str, after: &str) -> bool {
+    let class = class_after(after);
+    let class_at = script::find_in_code(after, "class ").first().copied();
+    class_at.is_some_and(|at| !script::find_in_code(&after[..at], "export").is_empty())
+        || script::find_in_code(text, "export").into_iter().any(|at| {
+            let rest = text[at + "export".len()..].trim_start();
+            if !rest.starts_with(['{', '/']) {
+                return false;
+            }
+            let rest = without_comments(rest, true);
+            let list = rest.trim_start().strip_prefix('{');
+            let names = list.and_then(|list| list.split('}').next()).unwrap_or_default();
+            // Not `Card as Other`: the name to import is that of the class.
+            names.split(',').any(|name| name.trim() == class)
+        })
+}
+
 /// What a script of the project declares.
 fn declared_in_script(text: &str, path: &str) -> Facts {
     let mut facts = Facts::default();
@@ -413,6 +436,7 @@ fn declared_in_script(text: &str, path: &str) -> Facts {
                 pipe: None,
                 imports: list_names(object, "imports"),
                 origin: Origin::File(path.into()),
+                is_exported: is_exported(text, after),
                 file: path.into(),
             });
             let template = property(object, "templateUrl").and_then(|at| string(&object[at..]));
@@ -433,13 +457,16 @@ fn declared_in_script(text: &str, path: &str) -> Facts {
     for (object, after) in decorated(text, "@Pipe(") {
         let standalone = property(object, "standalone").map(|at| &object[at..]);
         if let Some(name) = property(object, "name").and_then(|at| string(&object[at..])) {
-            facts.declarations.push(Arc::new(pipe(
-                class_after(after),
-                name,
-                standalone.map(|value| value.starts_with("true")),
-                Origin::File(path.into()),
-                path,
-            )));
+            facts.declarations.push(Arc::new(Declaration {
+                is_exported: is_exported(text, after),
+                ..pipe(
+                    class_after(after),
+                    name,
+                    standalone.map(|value| value.starts_with("true")),
+                    Origin::File(path.into()),
+                    path,
+                )
+            }));
         }
     }
     for (object, after) in decorated(text, "@NgModule(") {
@@ -751,7 +778,11 @@ impl Workspace {
         for declaration in all().flat_map(|facts| &facts.declarations) {
             if names.contains(declaration.class.as_str()) {
                 scope.available.push(Arc::clone(declaration));
-            } else if can_import && is_standalone(declaration) && !Arc::ptr_eq(declaration, &own) {
+            } else if can_import
+                && is_standalone(declaration)
+                && !Arc::ptr_eq(declaration, &own)
+                && (declaration.is_exported || *declaration.file == **component)
+            {
                 scope.importable.push(Arc::clone(declaration));
             }
         }

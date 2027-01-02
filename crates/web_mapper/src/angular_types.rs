@@ -5,6 +5,7 @@
 //! them up there. The checker connects the two, whichever file changes. A template in a file of its own finds its class
 //! in the same way, by its path.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use rustc_hash::FxHashMap;
@@ -23,7 +24,7 @@ use crate::expression::quoted;
 /// unknown selector. `C` and `N` are the names of all that the selectors of an element can lead to, known or not:
 /// components and directives. Which directives are in scope is not known. So the type of a component's input decides,
 /// then that of any of the directives, and an event of the DOM that is also the output of a directive can be either.
-pub const HELPERS: &str = "\
+const HELPERS: &str = "\
 declare global { interface __VLS_Angular {} }
 type __VLS_Lookup<K extends string> = __VLS_Angular extends { [P in K]: infer V } ? V : any;
 type __VLS_Entry<T> = __VLS_Any<T> extends true ? any : T[Exclude<keyof T, \"tag\">];
@@ -53,6 +54,20 @@ declare function __VLS_guard<T, K extends string>(): __VLS_Any<__VLS_Entry<T>> e
 declare function __VLS_never(): never;
 declare const __VLS_shown: boolean;
 ";
+
+/// The interface with those of all selectors, and the one that a template has instead if it can use classes that only its
+/// own file has.
+const ROOT: &str = "__VLS_Angular";
+const OWN: &str = "__VLS_Own";
+
+/// The types above, for a template with `OWN` or without.
+pub fn helpers(has_own: bool) -> Cow<'static, str> {
+    if has_own {
+        Cow::Owned(HELPERS.replace(&format!("{ROOT} extends"), &format!("{OWN} extends")))
+    } else {
+        Cow::Borrowed(HELPERS)
+    }
+}
 
 /// The type a template has for a selector. A name that is not declared would be slower: the checker compares it to every
 /// global name, to suggest a similar one.
@@ -87,6 +102,39 @@ pub fn templates(file: P<SourceFile>) -> Vec<String> {
     file.statements().nodes().iter().flat_map(|&class| templates_of(file, class)).collect()
 }
 
+/// The classes with names and a decorator of Angular. A test can declare one in a function.
+pub fn classes(file: P<SourceFile>) -> Vec<P<SyntaxNode>> {
+    fn visit(node: P<SyntaxNode>, classes: &mut Vec<P<SyntaxNode>>) {
+        classes.extend(is_declared(node).then_some(node));
+        node.for_each_child(&mut |child| {
+            visit(child, classes);
+            false
+        });
+    }
+    fn is_declared(node: P<SyntaxNode>) -> bool {
+        let is_angular = |&node: &P<SyntaxNode>| {
+            decorator(node).is_some_and(|(name, _)| DECORATORS.contains(&name))
+        };
+        node.kind() == SyntaxKind::ClassDeclaration
+            && node.name().is_some()
+            && node.modifier_nodes().iter().any(is_angular)
+    }
+    let statements = file.statements().nodes();
+    let mut classes: Vec<_> =
+        statements.iter().copied().filter(|&node| is_declared(node)).collect();
+    // Few files have one in a function, and the others need not be read for it.
+    let written = DECORATORS
+        .iter()
+        .map(|name| memchr::memmem::find_iter(file.text().as_bytes(), &format!("@{name}")).count());
+    if written.sum::<usize>() > classes.len() {
+        classes.clear();
+        for &node in statements {
+            visit(node, &mut classes);
+        }
+    }
+    classes
+}
+
 /// The global interface for a selector: `kind` is `Component`, `Directive` or `Pipe`. That of a file is a `Template`.
 pub fn interface(kind: &str, name: &str) -> String {
     let mut result = format!("__VLS_{kind}_");
@@ -101,6 +149,8 @@ pub fn interface(kind: &str, name: &str) -> String {
     }
     result
 }
+
+const DECORATORS: [&str; 4] = ["Component", "Directive", "Pipe", "NgModule"];
 
 /// The names of members in a template and in the class.
 #[derive(Default)]
@@ -168,38 +218,209 @@ fn decorated(file: P<SourceFile>, module: &str, code: &mut Code) {
         let Some(name) = class.name() else {
             continue;
         };
-        let is_default =
-            class.modifier_nodes().iter().any(|node| node.kind() == SyntaxKind::DefaultKeyword);
-        for (decorator, call) in class.modifier_nodes().iter().filter_map(|&node| decorator(node)) {
-            let options = call.arguments().first().copied();
-            let mut interfaces = Vec::new();
-            match decorator {
-                "Component" | "Directive" => {
-                    let selector = options.and_then(|options| string_option(options, "selector"));
-                    interfaces = interfaces_of(selector.unwrap_or_default());
-                }
-                "Pipe" => interfaces.extend(
-                    options
-                        .and_then(|options| string_option(options, "name"))
-                        .map(|name| interface("Pipe", name)),
-                ),
-                _ => {}
+        let is_default = has_modifier(SyntaxKind::DefaultKeyword);
+        // See `angular::generate`.
+        let module = quoted(&format!("./{module}.js"));
+        let export = if is_default { "default" } else { name.text() };
+        push_decorated(code, file, class, ROOT, &format!("import({module}).{export}"));
+    }
+}
+
+/// Adds a class with a name to the interfaces of its selectors, see `push_class`. `class_type` is the type of the class.
+fn push_decorated(
+    code: &mut Code,
+    file: P<SourceFile>,
+    class: P<SyntaxNode>,
+    root: &str,
+    class_type: &str,
+) {
+    let Some(name) = class.name() else {
+        return;
+    };
+    for (decorator, call) in class.modifier_nodes().iter().filter_map(|&node| decorator(node)) {
+        let options = call.arguments().first().copied();
+        let mut interfaces = Vec::new();
+        match decorator {
+            "Component" | "Directive" => {
+                let selector = options.and_then(|options| string_option(options, "selector"));
+                interfaces = interfaces_of(selector.unwrap_or_default());
             }
-            // The types of a generic class depend on what the template passes to it.
-            let is_generic = !class.type_parameters().is_empty();
-            // See `angular::translate`.
-            let export = if is_default { "default" } else { name.text() };
-            let class_type = format!("import({}).{export}", quoted(&format!("./{module}.js")));
-            let context = context_inputs(class, || self::members(file, class, &class_type).inputs);
-            let members =
-                if is_generic { Members::default() } else { members(file, class, &class_type) };
-            let mut types = format!("type: typeof {class_type}");
-            if !members.accepted.is_empty() {
-                let _ = write!(types, "; statics: typeof {class_type} & {{ {}}}", members.accepted);
+            "Pipe" => interfaces.extend(
+                options
+                    .and_then(|options| string_option(options, "name"))
+                    .map(|name| interface("Pipe", name)),
+            ),
+            _ => {}
+        }
+        // The types of a generic class depend on what the template passes to it.
+        let is_generic = !class.type_parameters().is_empty();
+        let context = context_inputs(class, || self::members(file, class, class_type).inputs);
+        let members =
+            if is_generic { Members::default() } else { members(file, class, class_type) };
+        let mut types = format!("type: typeof {class_type}");
+        if !members.accepted.is_empty() {
+            let _ = write!(types, "; statics: typeof {class_type} & {{ {}}}", members.accepted);
+        }
+        push_class(code, file, name, root, &interfaces, &types, &members, context.as_deref());
+    }
+}
+
+/// The classes of the file that the template of a component can use and that other files cannot name.
+pub fn own_classes(
+    file: P<SourceFile>,
+    component: P<SyntaxNode>,
+    classes: &[P<SyntaxNode>],
+) -> Vec<P<SyntaxNode>> {
+    let is_exported = |class: P<SyntaxNode>| {
+        class.modifier_nodes().iter().any(|node| node.kind() == SyntaxKind::ExportKeyword)
+    };
+    if classes.iter().all(|&class| is_exported(class)) {
+        return Vec::new();
+    }
+    let value = |name| option(options_of(component, "Component")?, name);
+    let mut names = Vec::new();
+    let mut is_any = false;
+    if let Some(imports) = value("imports") {
+        identifiers(imports, &mut names);
+    } else if value("standalone").is_none_or(|value| value.kind() != SyntaxKind::TrueKeyword) {
+        if let Some(scope) = component.parent() {
+            declared_with(scope, component, &mut names);
+        }
+        // Something else can declare it. Without `standalone`, which version of Angular it is says whether that can be.
+        let can_be_declared =
+            value("standalone").is_some() || !is_exported(component) && !is_listed(file, component);
+        is_any = names.is_empty() && can_be_declared;
+    }
+    // Where the template can name classes of the file, from the nearest.
+    let scopes = || std::iter::successors(component.parent(), |node| node.parent());
+    let mut at = 0;
+    while let Some(&name) = names.get(at) {
+        at += 1;
+        let mut more = Vec::new();
+        if let Some(list) = scopes().find_map(|scope| list_of(scope, name)) {
+            identifiers(list, &mut more);
+        }
+        more.retain(|name| !names.contains(name));
+        names.append(&mut more);
+    }
+    let mut own: Vec<P<SyntaxNode>> = Vec::new();
+    for scope in scopes() {
+        for &class in classes.iter().filter(|class| class.parent() == Some(scope)) {
+            let name = class.name().map_or("", |name| name.text());
+            let is_usable = class == component || is_any || names.contains(&name);
+            let is_hidden =
+                own.iter().any(|own| own.name().is_some_and(|other| other.text() == name));
+            if is_usable && !is_hidden && options_of(class, "NgModule").is_none() {
+                own.push(class);
             }
-            push_class(code, file, name, &interfaces, &types, &members, context.as_deref());
         }
     }
+    own.retain(|&class| !is_exported(class));
+    // Few templates have their own component in them.
+    if own == [component] && !has_own_selector(file, component) {
+        own.clear();
+    }
+    own
+}
+
+/// The object in the decorator of a class.
+fn options_of(class: P<SyntaxNode>, name: &str) -> Option<P<SyntaxNode>> {
+    let mut decorators = class.modifier_nodes().iter().filter_map(|&node| decorator(node));
+    decorators.find(|(own, _)| *own == name)?.1.arguments().first().copied()
+}
+
+/// Whether the selector of a component is anywhere else in the file.
+fn has_own_selector(file: P<SourceFile>, component: P<SyntaxNode>) -> bool {
+    let selector =
+        options_of(component, "Component").and_then(|own| string_option(own, "selector"));
+    selector.unwrap_or_default().split(',').any(|part| {
+        let name = part.trim().trim_matches(['[', ']']);
+        !name.is_empty() && file.text().matches(name).count() > 1
+    })
+}
+
+/// Whether the file exports a class in a list: `export { Host }`.
+fn is_listed(file: P<SourceFile>, class: P<SyntaxNode>) -> bool {
+    file.statements().nodes().iter().any(|statement| {
+        statement.kind() == SyntaxKind::ExportDeclaration
+            && statement.module_specifier().is_none()
+            && statement.as_export_declaration().export_clause.is_some_and(|clause| {
+                clause.kind() == SyntaxKind::NamedExports
+                    && clause.elements().iter().any(|own| {
+                        let name = own.property_name().or(own.name());
+                        name.and_then(name_text) == class.name().and_then(name_text)
+                    })
+            })
+    })
+}
+
+/// What a name in `imports` stands for, if `scope` declares it: the `exports` of a module, or a constant.
+fn list_of(scope: P<SyntaxNode>, name: &str) -> Option<P<SyntaxNode>> {
+    let is_name = |node: P<SyntaxNode>| node.name().and_then(name_text) == Some(name);
+    let mut found = None;
+    scope.for_each_child(&mut |node| {
+        if node.kind() == SyntaxKind::ClassDeclaration && is_name(node) {
+            found = options_of(node, "NgModule").and_then(|options| option(options, "exports"));
+        } else if node.kind() == SyntaxKind::VariableStatement {
+            let list = node.as_variable_statement().declaration_list;
+            let declared = list.as_variable_declaration_list().declarations.nodes();
+            let declared = declared.iter().find(|&&declared| is_name(declared));
+            found = declared.and_then(|declared| declared.initializer());
+        }
+        found.is_some()
+    });
+    found
+}
+
+/// The names in a list: `[A, ui.B, forwardRef(() => C)]` has `A`, `ui` and `C`, as `B` is not a name of the file.
+fn identifiers(node: P<SyntaxNode>, names: &mut Vec<&'static str>) {
+    match node.kind() {
+        SyntaxKind::Identifier => names.push(node.text()),
+        SyntaxKind::PropertyAccessExpression => {
+            if let Some(object) = node.expression() {
+                identifiers(object, names);
+            }
+        }
+        _ => {
+            node.for_each_child(&mut |child| {
+                identifiers(child, names);
+                false
+            });
+        }
+    }
+}
+
+/// The names in `declarations` and `imports` of the modules and test beds that declare a component.
+fn declared_with(node: P<SyntaxNode>, component: P<SyntaxNode>, names: &mut Vec<&'static str>) {
+    if node.kind() == SyntaxKind::ObjectLiteralExpression
+        && let Some(declarations) = option(node, "declarations")
+    {
+        let mut own = Vec::new();
+        identifiers(declarations, &mut own);
+        if component.name().is_some_and(|name| own.contains(&name.text())) {
+            names.append(&mut own);
+            if let Some(imports) = option(node, "imports") {
+                identifiers(imports, names);
+            }
+        }
+    }
+    node.for_each_child(&mut |child| {
+        declared_with(child, component, names);
+        false
+    });
+}
+
+/// Declares `OWN`: `ROOT`, but with the classes of `own_classes` in place of those that have the same selectors. The text
+/// has each by the name that `own_name` gives its position.
+pub fn push_own(code: &mut Code, file: P<SourceFile>, classes: &[P<SyntaxNode>]) {
+    code.push(&format!("interface {OWN} extends {ROOT} {{}}\n"));
+    for (i, &class) in classes.iter().enumerate() {
+        push_decorated(code, file, class, OWN, &own_name(i));
+    }
+}
+
+pub fn own_name(position: usize) -> String {
+    format!("{OWN}{position}")
 }
 
 /// The classes of a package, from what the Angular compiler writes into its types:
@@ -282,7 +503,7 @@ fn compiled(file: P<SourceFile>, base: &str, code: &mut Code) -> Option<()> {
                 compiled_members(*inputs).into_iter().map(|(public, member, _)| (public, member));
             members.filter(|(_, member)| !is_accepting(class, member)).collect()
         });
-        push_class(code, file, name, &interfaces, &types, &members, context.as_deref());
+        push_class(code, file, name, ROOT, &interfaces, &types, &members, context.as_deref());
     }
     Some(())
 }
@@ -551,11 +772,12 @@ fn interfaces_of(selector: &str) -> Vec<String> {
     interfaces
 }
 
-/// Adds a class to the global interfaces of its selectors. `types` are the members that say what it is.
+/// Adds a class to the interfaces of its selectors, and those to the interface `root`. `types` are the members that say what it is.
 fn push_class(
     code: &mut Code,
     file: P<SourceFile>,
     name: P<SyntaxNode>,
+    root: &str,
     interfaces: &[String],
     types: &str,
     members: &Members,
@@ -567,7 +789,7 @@ fn push_class(
         code.push(if code.is_empty() { "declare global {\n" } else { "" });
         let _ = write!(
             code.text,
-            "interface __VLS_Angular {{ {interface}: {interface} }}\ninterface {interface} {{\n"
+            "interface {root} {{ {interface}: {interface} }}\ninterface {interface} {{\n"
         );
         // Every declaration has this one, so that the selector leads to all of them.
         code.mapped("tag", span, Kind::ATOM, Feature::Definition);
