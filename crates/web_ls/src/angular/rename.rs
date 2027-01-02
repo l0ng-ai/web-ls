@@ -16,7 +16,7 @@ use web_syntax::css::NodeKind;
 use web_syntax::markup::{self, Element, Language};
 use web_syntax::script::angular_pattern_end;
 
-use super::{Declaration, Origin, Scope, Scopes, is_test, pipes, pipes_in, split, string};
+use super::{Declaration, Origin, Scope, Scopes, is_test, pipes, split, string};
 use crate::declared::words as identifiers;
 use crate::document::Document;
 use crate::imports::{Imported, imported};
@@ -586,38 +586,6 @@ fn rename_members(
     true
 }
 
-/// How long the expression after `${` is. A `>` in it closes nothing.
-fn interpolated(text: &str) -> usize {
-    let mut depth = 0;
-    let mut quote = None;
-    let mut is_escaped = false;
-    for (at, c) in text.char_indices() {
-        match (quote, c) {
-            _ if is_escaped => is_escaped = false,
-            (Some(_), '\\') => is_escaped = true,
-            (Some(open), _) if c == open => quote = None,
-            (None, '"' | '\'' | '`') => quote = Some(c),
-            (None, '{') => depth += 1,
-            (None, '}') if depth == 0 => return at,
-            (None, '}') => depth -= 1,
-            _ => {}
-        }
-    }
-    text.len()
-}
-
-fn pipe_names(document: &Document) -> Vec<Span> {
-    let mut found = pipes(document);
-    let mut others = block_expressions(&document.text);
-    // Those in `${...}` of a template string.
-    for (at, mark) in document.text.match_indices("${") {
-        let start = at + mark.len();
-        others.push(Span::new(start, start + interpolated(&document.text[start..])));
-    }
-    found.extend(pipes_in(&document.text, &others));
-    found
-}
-
 impl Workspace {
     /// The classes in the scripts of the project that mention the name.
     fn classes_with(&self, name: &str) -> Vec<Source> {
@@ -837,7 +805,7 @@ impl Workspace {
             target.class = own.map(|own| (own.class.clone(), own.file.clone()));
             Ok(Some(target))
         };
-        if let Some(name) = pipe_names(document).into_iter().find(|name| name.touches(offset)) {
+        if let Some(name) = pipes(document).into_iter().find(|name| name.touches(offset)) {
             let is_own = |own: &Declaration| own.pipe.as_deref() == Some(name.text(text));
             let mut owners = self.classes_with(name.text(text)).into_iter();
             let is_known =
@@ -1131,7 +1099,7 @@ impl Workspace {
             let uses: Vec<usize> = if is_tag {
                 tags(text, name).collect()
             } else {
-                let names = pipe_names(&document).into_iter();
+                let names = pipes(&document).into_iter();
                 names.filter(|own| own.text(text) == name).map(|own| own.start as usize).collect()
             };
             for at in uses {

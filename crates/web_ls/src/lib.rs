@@ -905,7 +905,9 @@ impl Extension for WebExtension {
             if let Some(document) = workspace.document_with_text(&path, file.original_text().into())
             {
                 diagnostics.extend(check::diagnostics(&document));
-                diagnostics.extend(workspace.missing_pipes(&document));
+                diagnostics.extend(
+                    workspace.missing_pipes(&document, || template::are_bodies_checked(ls)),
+                );
             }
         }
         if let Some(path) = path_of(uri).filter(|path| is_plain_script(path))
@@ -916,7 +918,9 @@ impl Extension for WebExtension {
                 && let Some(document) = workspace.inline_document(&path, text.into())
             {
                 diagnostics.extend(check::diagnostics(&document));
-                diagnostics.extend(workspace.missing_pipes(&document));
+                diagnostics.extend(
+                    workspace.missing_pipes(&document, || template::are_bodies_checked(ls)),
+                );
             }
         }
         // Astro has JSX whatever the project's `jsx` option is.

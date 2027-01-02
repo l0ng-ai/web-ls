@@ -908,32 +908,45 @@ impl<'a> Scopes<'a> {
     }
 }
 
-/// The names of the pipes in the expressions of a template.
+/// The names of the pipes in the expressions of a template, or of each in a script.
 fn pipes(document: &Document) -> Vec<Span> {
-    let text = &*document.text;
-    let mut expressions = Vec::new();
-    let mut pos = 0;
-    while let Some(open) = text[pos..].find("{{").map(|at| pos + at + 2) {
-        let end = text[open..].find("}}").map_or(text.len(), |at| open + at);
-        expressions.push(Span::new(open, end));
-        pos = end;
-    }
-    let tree = markup::parse(text, Language::Html);
-    for attribute in tree.elements.iter().flat_map(|element| &element.attributes) {
-        if attribute.name.text(text).starts_with(['[', '*'])
-            && let Some(value) = attribute.value
-        {
-            expressions.push(value);
-        }
-    }
-    pipes_in(text, &expressions)
+    let whole = [Span::new(0, document.text.len())];
+    let templates = document.inline.as_ref().map_or(&whole[..], |(inline, _)| &inline.templates);
+    let names = templates.iter().flat_map(|template| {
+        let names = web_mapper::pipe_names(template.text(&document.text)).into_iter();
+        names.map(|name| Span { start: name.start, end: name.end }.shifted(template.start))
+    });
+    names.collect()
 }
 
-fn pipes_in(text: &str, expressions: &[Span]) -> Vec<Span> {
-    let names = expressions.iter().flat_map(|own| {
-        web_mapper::pipe_names(text, web_mapper::Span { start: own.start, end: own.end })
-    });
-    names.map(|name| Span { start: name.start, end: name.end }).collect()
+/// Where Angular's compiler says nothing about a pipe: in comments, in elements with `ngNonBindable` and, if it does not
+/// check the bodies of templates, in what blocks and structural directives show.
+fn unchecked(text: &str, are_bodies_checked: bool) -> Vec<Span> {
+    let tree = markup::parse(text, Language::Html);
+    let mut found = tree.comments;
+    for element in &tree.elements {
+        let name = |own: &web_syntax::html::Attribute| own.name.text(text);
+        let is_template = !are_bodies_checked
+            && (element.tag.text(text) == "ng-template"
+                || element.attributes.iter().any(|own| name(own).starts_with('*')));
+        if !is_template && !element.attributes.iter().any(|own| name(own) == "ngNonBindable") {
+            continue;
+        }
+        if !markup::is_void(element.tag.text(text)) && !element.open.text(text).ends_with("/>") {
+            let end = element.close.map_or(text.len() as u32, |close| close.start);
+            found.push(Span { start: element.open.end, end });
+        }
+        // The element of `*ngIf` is in the template.
+        if is_template && element.tag.text(text) != "ng-template" {
+            let own = element.attributes.iter().filter(|own| !name(own).starts_with('*'));
+            found.extend(own.filter_map(|own| own.value.or(own.braces)));
+        }
+    }
+    if !are_bodies_checked {
+        let bodies = web_mapper::block_bodies(text).into_iter();
+        found.extend(bodies.map(|body| Span { start: body.start, end: body.end }));
+    }
+    found
 }
 
 impl Workspace {
@@ -1172,13 +1185,18 @@ impl Workspace {
     }
 
     /// The pipes that the component of the template does not import.
-    pub(crate) fn missing_pipes(&self, document: &Document) -> Vec<lsproto::Diagnostic> {
+    pub(crate) fn missing_pipes(
+        &self,
+        document: &Document,
+        are_bodies_checked: impl Fn() -> bool,
+    ) -> Vec<lsproto::Diagnostic> {
         if !self.is_angular(document) {
             return Vec::new();
         }
         let text = &*document.text;
         let mut result = Vec::new();
         let mut scopes = Scopes::new(self, document);
+        let mut skipped = None;
         for name in pipes(document) {
             let scope = scopes.at(name.start);
             let own = name.text(text);
@@ -1187,6 +1205,10 @@ impl Workspace {
             // Without Angular's types nothing is known.
             let is_known = scope.is_complete;
             if is_available || !is_known {
+                continue;
+            }
+            let skipped = skipped.get_or_insert_with(|| unchecked(text, are_bodies_checked()));
+            if skipped.iter().any(|own| own.touches(name.start)) {
                 continue;
             }
             result.push(lsproto::Diagnostic {

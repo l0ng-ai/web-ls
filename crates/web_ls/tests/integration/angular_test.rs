@@ -1958,6 +1958,142 @@ fn pipes_have_to_be_imported() {
     }
 }
 
+/// Everywhere that a template can have a pipe. `X` stands for a value with one.
+pub const PIPE_PLACES: [&str; 30] = [
+    "{{ X }}",
+    "<p [title]=\"X\" title=\"{{ '}}' + (X) }}\"></p>",
+    "<p bind-title=\"X\"></p>",
+    "<p *ngIf=\"X; else other\"></p>",
+    "@if (X) { a }",
+    "@if (1) { a } @else if (X; as b) { {{ b }} }",
+    "@if (1) { @if (/[|]/.test('') && (X)) { a } }",
+    "@if (')' + (X)) { a }",
+    "@if ('a | b; c' || (X)) { a }",
+    "@if (`a | ${X}`) { a }",
+    "@for (a of X; track a) { b }",
+    "@switch (X) { @case (1) { a } }",
+    "@switch (1) { @case (X) { a } }",
+    "@let b = X;",
+    "@let c = ';' + X;",
+    "@defer (on idle; prefetch when X) { a }",
+    "{X, plural, other {a}}",
+    "{1, select, other {b {X, plural, other {a}}}}",
+    "<textarea>{{ X }}</textarea>",
+    "<pre>@if (X) { a }</pre>",
+    "@for ((a of X); track a) { b }",
+    "@if (1) { a } @else  if (X) { b }",
+    "@if (f(/[)(]/) && (X)) { a }",
+    "<style>a { }</STYLE>{{ X }}",
+    "<input ngNonBindable>{{ X }}",
+    "@switch (1) { @case (1) { a } @default never (X); }",
+    "@if (; X) { a }",
+    "@if (/[(]/.test('') && /[)]/.test('') && (X)) { a }",
+    "@let item <p [title]=\"X\"></p>",
+    "<p on-click=\"count\" [(a)]=\"X\"></p>",
+];
+/// What Angular does not read: for it the last block ends in the regular expression.
+pub const NO_PIPE_PLACES: [&str; 6] = [
+    "<!-- {{ X }} @if (X) { } @if ( -->",
+    "<p ngNonBindable>{{ X }} @if (X) { a }<i [title]=\"X\"></i></p>",
+    "@if ('count | shout') { a }",
+    "{1, plural, other {count | shout, select one}}",
+    "<p on-click=\"flags = flags | shout\"></p>",
+    "@if (/[|)]/.test('') && (count | shout)) { a }",
+];
+
+/// A project with a pipe of its own, and the lines of a template with `X` replaced.
+fn piped(lines: &[&str], value: &str, page: &str, checks: &str) -> Project {
+    let html = lines.join("\n").replace('X', value);
+    piped_page("templateUrl: './page.html'", &html, page, checks)
+}
+
+fn piped_page(template: &str, html: &str, page: &str, checks: &str) -> Project {
+    let pipe = "import { Pipe } from '@angular/core'\n@Pipe({ name: 'shout', standalone: true })\nexport class ShoutPipe { transform(value: any): any { return value } }\n";
+    let page = pages(template).replace("UpperCasePipe]", page)
+        + "import { ShoutPipe } from './shout.pipe'\n";
+    let config =
+        CONFIG.replacen('{', &format!("{{\"angularCompilerOptions\": {{ {checks} }}, "), 1);
+    page_project(&[
+        ("page.html", html),
+        ("page.ts", &page),
+        ("shout.pipe.ts", pipe),
+        ("tsconfig.json", &config),
+    ])
+}
+
+#[test]
+fn pipes_in_every_expression() {
+    for template in PIPE_PLACES {
+        let template = template.replacen('X', "count | sh/*|*/out", 1);
+        let project = piped(&[&template], "count | shout", "ShoutPipe]", "");
+        let response: lsproto::DefinitionResponse =
+            project.typed(Method::TEXT_DOCUMENT_DEFINITION, "");
+        assert_eq!(project.show(response.locations), ["shout.pipe.ts:3:ShoutPipe"], "{template}");
+        project.close();
+    }
+    let lines = [&NO_PIPE_PLACES[..], &PIPE_PLACES].concat();
+    let project =
+        piped(&[&["{{ 1 | sh/*|*/out }}"], &lines[..]].concat(), "count | shout", "ShoutPipe]", "");
+    let response: lsproto::ReferencesResponse = project
+        .typed(Method::TEXT_DOCUMENT_REFERENCES, r#","context":{"includeDeclaration":false}"#);
+    let found = project.show(response.locations);
+    project.close();
+    for (i, line) in lines.iter().enumerate() {
+        let count =
+            found.iter().filter(|own| own.starts_with(&format!("page.html:{}:", i + 2))).count();
+        let expected = line.matches('X').count();
+        assert_eq!(count, expected, "{line}: {found:?}");
+    }
+    let missing = |line: &str, checks: &str| {
+        let mut found = errors(piped(&["/*|*/", line], "count | shout", "NgClass]", checks));
+        found.retain(|error| error.starts_with("8004"));
+        found
+    };
+    // Without the import each of them is a mistake, as Angular's compiler says.
+    for line in lines {
+        let found = missing(line, "\"strictTemplates\": true");
+        let expected = if PIPE_PLACES.contains(&line) { line.matches('X').count() } else { 0 };
+        assert_eq!(found, vec!["8004 shout"; expected], "{line}");
+    }
+    // Without `strictTemplates` Angular does not check what blocks and structural directives show.
+    let template = "@if (X) { {{ X }} @let b = X; } @else if (X) { {{ X }} } @switch (X) { @case (X) { {{ X }} } } \
+        @for (a of X; track a) { {{ X }} } @empty { {{ X }} } @defer { {{ X }} } @placeholder { {{ X }} } \
+        <p *ngIf=\"X\" [title]=\"X\">{{ X }}</p><ng-template [ngIf]=\"X\">{{ X }}</ng-template>{{ X }}";
+    assert_eq!(missing(template, "").len(), 10);
+    assert_eq!(missing(template, "\"fullTemplateTypeCheck\": true").len(), 19);
+
+    // A template in the decorator, after that of another component.
+    let inline = |template: &str, page: &str| {
+        piped_page(&format!("template: `{template}`"), "", page, "\"strictTemplates\": true")
+    };
+    let project = inline("@if (count | sh/*|*/out) { }", "ShoutPipe]");
+    let response: lsproto::DefinitionResponse = project.typed(Method::TEXT_DOCUMENT_DEFINITION, "");
+    assert_eq!(project.show(response.locations), ["shout.pipe.ts:3:ShoutPipe"]);
+    project.close();
+    for (template, expected) in [
+        ("/*|*/@if (count | shout) { }", &["8004 shout"][..]),
+        ("/*|*/<!-- @if (count | shout) { } -->", &[]),
+        ("/*|*/<p ngNonBindable>@if (count | shout) { }</p>", &[]),
+    ] {
+        let mut found = errors(inline(template, "NgClass]"));
+        found.retain(|error| error.starts_with("8004"));
+        assert_eq!(found, expected, "{template}");
+    }
+}
+
+/// The translated code ends `@let` where Angular does.
+#[test]
+fn let_with_a_semicolon_in_a_string() {
+    let page = pages("templateUrl: './page.html'");
+    let html = "@let b = ';' + ('a' | upper/*|*/case);\n{{ b.nope }}";
+    let files = [("page.html", html), ("page.ts", &*page)];
+    let project = page_project(&files);
+    let hover: lsproto::Hover = project.typed(Method::TEXT_DOCUMENT_HOVER, "");
+    project.close();
+    assert!(format!("{hover:?}").contains("uppercase"), "{hover:?}");
+    assert_eq!(errors(page_project(&files)), ["2339 nope"]);
+}
+
 #[test]
 fn definitions_and_references_of_what_templates_use() {
     let page = pages("templateUrl: './page.html'");

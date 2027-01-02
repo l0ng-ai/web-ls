@@ -2,6 +2,7 @@
 
 use tsrs_lsproto::{self as lsproto, Json, Method};
 
+use crate::angular_test::{NO_PIPE_PLACES, PIPE_PLACES};
 use crate::harness::Project;
 use crate::vue_test::CONFIG;
 
@@ -228,6 +229,27 @@ fn pipes_of_angular() {
     assert_eq!(renamed("page.html", "shout", "loud").unwrap(), changed);
     assert_eq!(renamed("parts.ts", "shout", "loud").unwrap(), changed);
     assert_eq!(renamed("page.html", "kit }}", "loud").unwrap_err(), IN_PACKAGE);
+}
+
+/// All of them, or the project does not compile any more. Those in comments, too, as in the rest of a template.
+#[test]
+fn pipes_in_every_expression() {
+    let pipe = format!(
+        "{HEAD}import {{ Pipe }} from '@angular/core'\n@Pipe({{ name: 'sh/*|*/out' }})\nexport class Shout {{ transform(s: any): any {{ return s }} }}\n@Component({{ templateUrl: './page.html' }})\nexport class Page {{ k = 1 }}\n"
+    );
+    let html = [&NO_PIPE_PLACES[..], &PIPE_PLACES].concat().join("\n");
+    // A `<` at the start of a line is no markup here.
+    let html = html + "\n@if (k\n<max && (X)) { a }";
+    let source = html.replace('X', "k | shout");
+    let changed = rename(&angular(&[("pipe.ts", &pipe), ("page.html", &source)]), "loud").unwrap();
+    let mut expected: Vec<String> = html
+        .lines()
+        .filter(|line| line.contains('X'))
+        .map(|line| format!("page.html: {}", line.replace('X', "k | loud")))
+        .collect();
+    expected.push("pipe.ts: @Pipe({ name: 'loud' })".to_string());
+    expected.sort();
+    assert_eq!(changed, expected);
 }
 
 #[test]

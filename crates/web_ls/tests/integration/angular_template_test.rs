@@ -442,7 +442,7 @@ fn imports_of_the_component() {
     assert!(found.contains(&"views/other.html:1:app-row".to_string()), "{found:?}");
     project.close();
     let without = script.replace(", UpperCasePipe],", "],");
-    let template = "/*|*/@if (count) { {{ 'a' | uppercase }} }\n";
+    let template = "/*|*/@if (count) { a } {{ 'a' | uppercase }}\n";
     let project = page_project(&[(VIEW, template), ("page.ts", &without)]);
     assert_eq!(current_errors(&project), ["8004 uppercase"]);
     let symbols = project.request(Method::TEXT_DOCUMENT_DOCUMENT_SYMBOL, "");

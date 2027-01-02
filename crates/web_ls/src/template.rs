@@ -256,6 +256,12 @@ struct Checks {
     events: bool,
     /// The types of pipes, which have no option of their own.
     pipes: bool,
+    /// What blocks and structural directives show.
+    bodies: bool,
+}
+
+pub fn are_bodies_checked(ls: &LanguageService) -> bool {
+    Checks::of(ls).bodies
 }
 
 impl Checks {
@@ -276,9 +282,9 @@ impl Checks {
                 Some(rest.trim_start_matches([' ', ':']).starts_with("true"))
             })
         };
-        let all = option("strictTemplates").unwrap_or_else(|| {
-            angular_version(ls, config.config_name()).is_some_and(|version| version >= 22)
-        });
+        let version = || angular_version(ls, config.config_name());
+        let all = option("strictTemplates")
+            .unwrap_or_else(|| version().is_some_and(|version| version >= 22));
         let is_on = |name| option(name).unwrap_or(all);
         Self {
             inputs: is_on("strictInputTypes"),
@@ -287,6 +293,10 @@ impl Checks {
             outputs: is_on("strictOutputEventTypes"),
             events: is_on("strictDomEventTypes"),
             pipes: all,
+            // Angular 22 does not read this one any more.
+            bodies: all
+                || option("fullTemplateTypeCheck") == Some(true)
+                    && version().is_none_or(|version| version < 22),
         }
     }
 

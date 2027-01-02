@@ -31,7 +31,8 @@ use tsrs_core::{Locale, P, ScriptKind, TextRange, tspath};
 use tsrs_spanmap::{Feature, Kind};
 
 pub use angular::{
-    inline_templates, is_before_pipe_name, is_of_context, is_pipe, pipe_names, uses_of_context,
+    block_bodies, inline_templates, is_before_pipe_name, is_of_context, is_pipe, pipe_names,
+    uses_of_context,
 };
 use code::Piece;
 pub use code::{Code, Span};

@@ -21,7 +21,7 @@ use crate::code::{Code, Edit, Piece, Span};
 use crate::expression::{camelize, capitalize, closers_with, is_identifier, quoted};
 use crate::scope::free_names;
 use crate::{Output, with_syntax_tree};
-pub use pipe_bar::is_before_pipe_name;
+pub use pipe_bar::{is_before_pipe_name, pipe_names};
 use web_syntax::script::angular_pattern_end;
 
 /// What is between these is there twice, and has its problems in the other place.
@@ -186,6 +186,27 @@ fn plain_text(file: P<SourceFile>, string: P<SyntaxNode>) -> Option<Span> {
     let text = source.get(start..end)?;
     let is_plain = !text.contains('\\') && source.as_bytes()[start - 1] == source.as_bytes()[end];
     is_plain.then(|| Span::new(start, end))
+}
+
+/// What blocks show in a template. Without `fullTemplateTypeCheck` Angular does not check it, except that of `@defer`.
+pub fn block_bodies(source: &str) -> Vec<Span> {
+    fn add(nodes: &[Node], found: &mut Vec<Span>) {
+        for node in nodes {
+            match node {
+                Node::Block {
+                    name: "if" | "else" | "else if" | "for" | "empty" | "case" | "default",
+                    body,
+                    ..
+                } => found.push(*body),
+                Node::Block { children, .. } => add(children, found),
+                Node::Element(element) => add(&element.children, found),
+                Node::Interpolation(_) => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    add(&Parser { source, pos: 0, open: Vec::new() }.parse(), &mut found);
+    found
 }
 
 /// The expressions in templates that use the variables of structural directives, each with the variable.
@@ -435,6 +456,8 @@ enum Node {
         name: &'static str,
         parameters: Option<Span>,
         children: Vec<Node>,
+        /// What is between the braces.
+        body: Span,
     },
 }
 
@@ -524,11 +547,12 @@ impl<'a> Parser<'a> {
         self.pos += name.len();
         if name == "let" {
             // `@let name = expression;`
-            let end = self.find(";");
+            let end = pipe_bar::end_of_let(self.source, self.pos).unwrap_or_else(|| self.find(";"));
             result.push(Node::Block {
                 name,
                 parameters: Some(Span::new(self.pos, end)),
                 children: Vec::new(),
+                body: Span::new(end, end),
             });
             self.pos = end;
             return;
@@ -548,15 +572,18 @@ impl<'a> Parser<'a> {
                 self.pos = start;
                 return;
             }
-            result.push(Node::Block { name, parameters, children: Vec::new() });
+            let body = Span::new(self.pos, self.pos);
+            result.push(Node::Block { name, parameters, children: Vec::new(), body });
             return;
         }
         self.pos += 1;
+        let from = self.pos;
         let children = self.children("{");
+        let body = Span::new(from, self.pos);
         if self.rest().starts_with('}') {
             self.pos += 1;
         }
-        result.push(Node::Block { name, parameters, children });
+        result.push(Node::Block { name, parameters, children, body });
     }
 
     fn element(&mut self) -> Element {
@@ -953,7 +980,7 @@ impl<'a> Writer<'a> {
             match node {
                 Node::Interpolation(span) => self.statement(*span),
                 Node::Element(element) => self.element(element),
-                Node::Block { name, parameters, children } => {
+                Node::Block { name, parameters, children, .. } => {
                     let scope = (self.context_names.len(), self.reserved.len());
                     self.block(name, *parameters, children, &mut chain, &mut blocks);
                     if *name != "let" {
@@ -1852,7 +1879,7 @@ pub fn is_pipe(expression: &str) -> bool {
 }
 
 /// The names of the pipes in `span`, an expression or the value of a structural directive.
-pub fn pipe_names(source: &str, span: Span) -> Vec<Span> {
+fn names_of_pipes(source: &str, span: Span) -> Vec<Span> {
     fn add(source: &str, expression: Expression, names: &mut Vec<Span>) {
         for pipe in expression.pipes {
             add(source, pipe.value, names);
