@@ -1009,6 +1009,55 @@ fn declarations_that_comments_have_too() {
 }
 
 #[test]
+fn classes_with_the_same_selector_after_a_comment() {
+    use crate::angular_test::{BEFORE_CLASSES, PARTS as PARTS_OF_ANGULAR, with_text_before};
+
+    let second = PARTS_OF_ANGULAR.replace("Card", "Tile").replace("Mark {", "Sign {");
+    let second = second
+        .replace("Mark,", "Sign,")
+        .replace("ShoutPipe", "LoudPipe")
+        .replace("Parts", "Others");
+    let page = |file: &str, module: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core'\nimport {{ {module} }} from './{file}'\n@Component({{ templateUrl: './{file}.html', imports: [{module}] }})\nexport class Page {{}}\n"
+        )
+    };
+    let html = "<app-card></app-card>\n<i appMark></i>\n{{ 'a' | shout }}\n";
+    let mut wrong = Vec::new();
+    for (class, marked, new_name) in [
+        ("Card", "<app-c/*|*/ard>", "app-other"),
+        ("Mark", "<i app/*|*/Mark", "appOther"),
+        ("ShoutPipe", "| sho/*|*/ut", "loud"),
+        ("Parts", "<app-c/*|*/ard>", "app-other"),
+    ] {
+        let change = |text: &str| {
+            let first = with_text_before(PARTS_OF_ANGULAR, class, text);
+            let marked = html.replacen(&marked.replace("/*|*/", ""), marked, 1);
+            let (first_page, second_page) = (page("first", "Parts"), page("second", "Others"));
+            let files = angular(&[
+                ("first.ts", &*first),
+                ("first-page.ts", &*first_page),
+                ("first.html", &*marked),
+                ("second.ts", &*second),
+                ("second-page.ts", &*second_page),
+                ("second.html", html),
+            ]);
+            rename(&files, new_name)
+        };
+        for text in BEFORE_CLASSES {
+            let changed = change(text);
+            let is_first = |lines: &Vec<String>| lines.iter().all(|line| line.starts_with("first"));
+            if !changed.as_ref().is_ok_and(is_first)
+                || changed != change(&text.replace("class", "thing"))
+            {
+                wrong.push(format!("{class} after {text:?}: {changed:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
 fn events_whose_type_has_its_own_declaration() {
     let page = "<script setup lang=\"ts\">\nimport Card from './Card.vue'\n</script>\n<template><Card @picked=\"1\" @label=\"1\" v-model:open=\"x\" /></template>\n";
     let run = |script: &str, more: &[(&str, &str)]| {

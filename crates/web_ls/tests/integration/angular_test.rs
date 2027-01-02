@@ -1987,6 +1987,143 @@ fn definitions_and_references_of_what_templates_use() {
     }
 }
 
+/// What can be between the decorator of a class and the class, with `class ` in it.
+pub const BEFORE_CLASSES: [&str; 5] = [
+    "// It shares a class with others.\n",
+    "/* a class with */ ",
+    "/**\n * A class with more.\n */\n",
+    "// a class with\n@Injectable({ providedIn: 'root' })\n",
+    "@Injectable({ providedIn: 'a class with' })\n",
+];
+
+/// A module with one of each.
+pub const PARTS: &str =
+    "import { Component, Directive, Pipe, NgModule, Input } from '@angular/core'
+declare const Injectable: any
+@Component({ selector: 'app-card', template: '', standalone: false })
+export class Card { @Input() title = '' }
+@Directive({ selector: '[appMark]', standalone: false })
+export class Mark { @Input() level = 1 }
+@Pipe({ name: 'shout', standalone: false })
+export class ShoutPipe { transform(value: string): string { return value } }
+@NgModule({ declarations: [Card, Mark, ShoutPipe], exports: [Card, Mark, ShoutPipe] })
+export class Parts {}
+";
+
+/// The script with the text before one of its classes.
+pub fn with_text_before(script: &str, class: &str, text: &str) -> String {
+    let class = format!("export class {class} ");
+    script.replace(&class, &format!("{text}{class}"))
+}
+
+#[test]
+fn references_of_classes_after_a_comment() {
+    let page = "import { Component } from '@angular/core'\nimport { Parts } from './parts'\n@Component({ templateUrl: './page.html', imports: [Parts] })\nexport class Page {}\n";
+    let html = "<app-card></app-card>\n<i appMark></i>\n{{ 'a' | shout }}\n";
+    let find = |class: &str, text: &str, marked: &str| {
+        let parts = with_text_before(PARTS, class, text);
+        let parts = parts.replacen(&marked.replace("/*|*/", ""), marked, 1);
+        let project = page_project(&[("parts.ts", &parts), ("page.ts", page), ("page.html", html)]);
+        let response: lsproto::ReferencesResponse = project
+            .typed(Method::TEXT_DOCUMENT_REFERENCES, r#","context":{"includeDeclaration":true}"#);
+        let mut found = project.show(response.locations);
+        found.sort();
+        project.close();
+        found
+    };
+    let mut wrong = Vec::new();
+    for (class, marked, used) in [
+        ("Card", "class Ca/*|*/rd ", "page.html:1:app-card"),
+        ("Mark", "class Ma/*|*/rk ", "page.html:2:appMark"),
+        ("ShoutPipe", "class Shout/*|*/Pipe ", "page.html:3:shout"),
+        // What the page has is known from the module.
+        ("Parts", "class Ca/*|*/rd ", "page.html:1:app-card"),
+    ] {
+        for text in BEFORE_CLASSES {
+            let found = find(class, text, marked);
+            let expected = find(class, &text.replace("class", "thing"), marked);
+            if found != expected || !found.iter().any(|own| own == used) {
+                wrong.push(format!("{class} after {text:?}: {found:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn completion_and_errors_of_classes_after_a_comment() {
+    let parts = PARTS.replace(", standalone: false", "");
+    let page = |template: &str, imports: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core'\nimport {{ Mark, ShoutPipe }} from './parts'\n@Component({{ template: `{template}`, imports: [{imports}] }})\nexport class Page {{}}\n"
+        )
+    };
+    let mut wrong = Vec::new();
+    for text in BEFORE_CLASSES {
+        for (class, template, imports, label) in [
+            ("Card", "<app/*|*/", "", "app-card"),
+            ("ShoutPipe", "{{ 'a' | sh/*|*/ }}", "", "shout"),
+            ("Mark", "<i appMark [/*|*/]></i>", "Mark", "[level]"),
+        ] {
+            let parts = with_text_before(&parts, class, text);
+            let project =
+                page_project(&[("parts.ts", &parts), ("page.ts", &page(template, imports))]);
+            let response: lsproto::CompletionResponse =
+                project.typed(Method::TEXT_DOCUMENT_COMPLETION, "");
+            let items = response.list.map(|list| list.items).or(response.items).unwrap_or_default();
+            let item = items.iter().find(|item| item.label == label);
+            // An item without its class in `imports` adds it.
+            let is_right = item.is_some_and(|item| {
+                let added = item.command.as_ref().map(|command| project.execute(command));
+                !imports.is_empty()
+                    || added.is_some_and(|files| {
+                        files.iter().any(|(_, text)| text.contains(&format!("imports: [{class}")))
+                    })
+            });
+            if !is_right {
+                wrong.push(format!("{label} after {text:?}: {:?}", item.map(|item| &item.command)));
+            }
+            project.close();
+        }
+        // That a pipe is missing is known only if all of `imports` is.
+        let parts = with_text_before(&parts, "ShoutPipe", text);
+        let page = page("{{ 'a' | nope }}/*|*/", "ShoutPipe");
+        let found = errors(page_project(&[("parts.ts", &parts), ("page.ts", &page)]));
+        if !found.iter().any(|error| error == "8004 nope") {
+            wrong.push(format!("errors after {text:?}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A decorator cannot use a class that comes after it, also if a comment before it has the name.
+#[test]
+fn no_import_of_a_class_that_comes_later() {
+    for (before, expected) in
+        [("// The class Late is below.\n", false), ("export class Late {}\n", true)]
+    {
+        let page = format!(
+            "import {{ Component }} from '@angular/core'\n{before}@Component({{ template: `<app/*|*/`, imports: [] }})\nexport class Page {{}}\n@Component({{ selector: 'app-late', template: '' }})\nexport class Late {{}}\n"
+        );
+        let project = page_project(&[("page.ts", &page)]);
+        let response: lsproto::CompletionResponse =
+            project.typed(Method::TEXT_DOCUMENT_COMPLETION, "");
+        let items = response.list.map(|list| list.items).or(response.items).unwrap_or_default();
+        assert_eq!(items.iter().any(|item| item.label == "app-late"), expected, "{before}");
+        project.close();
+    }
+}
+
+#[test]
+fn definition_of_a_class_that_a_comment_names() {
+    let parts = format!("// The class ShoutPipe is for names.\n{PARTS}");
+    let page = "import { Component } from '@angular/core'\nimport { Parts } from './parts'\n@Component({ template: `{{ 'a' | sho/*|*/ut }}`, imports: [Parts] })\nexport class Page {}\n";
+    let project = page_project(&[("parts.ts", &parts), ("page.ts", page)]);
+    let response: lsproto::DefinitionResponse = project.typed(Method::TEXT_DOCUMENT_DEFINITION, "");
+    assert_eq!(project.show(response.locations), ["parts.ts:9:ShoutPipe"]);
+    project.close();
+}
+
 #[test]
 fn outline_of_control_flow() {
     let template = "/*|*/@for (user of users; track user) { <p #field>{{ user }}</p> } @empty { <i></i> }\n@let total = 1;";

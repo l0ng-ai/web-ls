@@ -390,8 +390,17 @@ fn decorated<'a>(text: &'a str, decorator: &'a str) -> impl Iterator<Item = (&'a
     })
 }
 
+/// The text from the name of the class that a decorator is for. Comments and other decorators can come before it.
+fn from_class(text: &str) -> &str {
+    let mark = "class ";
+    let is_code =
+        |at: &usize| script::find_in_code(&text[..at + mark.len()], mark).last() == Some(at);
+    let at = text.match_indices(mark).map(|(at, _)| at).find(is_code);
+    at.map_or("", |at| text[at + mark.len()..].trim_start())
+}
+
 fn class_after(text: &str) -> &str {
-    text.split_once("class ").map_or("", |(_, rest)| identifier(rest.trim_start()))
+    identifier(from_class(text))
 }
 
 /// What a script of the project declares.
@@ -399,7 +408,8 @@ fn declared_in_script(text: &str, path: &str) -> Facts {
     let mut facts = Facts::default();
     for decorator in ["@Component(", "@Directive("] {
         for (object, after) in decorated(text, decorator) {
-            let body = &after[..after.find("\n@").unwrap_or(after.len())];
+            let body = from_class(after);
+            let body = &body[..body.find("\n@").unwrap_or(body.len())];
             let selector = property(object, "selector").and_then(|at| string(&object[at..]));
             let standalone = property(object, "standalone").map(|at| &object[at..]);
             let declaration = Arc::new(Declaration {
@@ -847,9 +857,9 @@ impl Workspace {
                 matches!(&declaration.origin, Origin::File(path) if **path == *scope.component);
             // A decorator cannot use a class that comes after it.
             if is_here
-                && !text[..object]
-                    .match_indices("class ")
-                    .any(|(at, word)| identifier(&text[at + word.len()..]) == class)
+                && !script::find_in_code(&text[..object], "class ")
+                    .into_iter()
+                    .any(|at| class_after(&text[at..]) == class)
             {
                 continue;
             }
@@ -1020,7 +1030,7 @@ impl Workspace {
     fn class_location(&self, declaration: &Declaration) -> Option<lsproto::Location> {
         let text = self.index.text(&declaration.file)?;
         let class = format!("class {}", declaration.class);
-        let at = text.match_indices(&class).map(|(at, _)| at).find(|at| {
+        let at = script::find_in_code(&text, &class).into_iter().find(|at| {
             !text[at + class.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
         })? + "class ".len();
         let file = self.other_document(&declaration.file, text);
