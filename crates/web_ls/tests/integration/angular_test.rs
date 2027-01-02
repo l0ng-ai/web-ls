@@ -3,7 +3,7 @@ use tsrs_lsproto::{self as lsproto, Method};
 use crate::harness::Project;
 use crate::vue_test::{CONFIG, errors};
 
-const COMMON: &str = "export interface Observable<T> { subscribe(next: (value: T) => void): void }
+pub const COMMON: &str = "export interface Observable<T> { subscribe(next: (value: T) => void): void }
 export declare class AsyncPipe { transform<T>(value: Observable<T> | null | undefined): T | null }
 export declare class DatePipe { transform(value: Date | string | number | null | undefined, format?: string): string | null }
 export declare class KeyValuePipe { transform<K, V>(value: ReadonlyMap<K, V>): { key: K; value: V }[] }
@@ -321,7 +321,7 @@ fn short_file_names() {
     assert!(found.is_empty(), "{found:?}");
 }
 
-const DECLARATIONS: &str = "
+pub const DECLARATIONS: &str = "
 export interface InputSignalWithTransform<T, W> { (): T; __brand: W }
 export interface InputSignal<T> extends InputSignalWithTransform<T, T> {}
 export interface Signal<T> { (): T }
@@ -335,7 +335,7 @@ export declare function Pipe(options: any): (target: any) => any
 export declare function Input(options?: any): (target: any, key: string) => void
 export declare function Output(options?: any): (target: any, key: string) => void
 ";
-const CARD: &str = "import { Component, Directive, EventEmitter, Input, Output, Pipe, input, model } from '@angular/core'
+pub const CARD: &str = "import { Component, Directive, EventEmitter, Input, Output, Pipe, input, model } from '@angular/core'
 @Component({ selector: 'app-card', template: '' })
 export class Card {
   @Input() title = ''
@@ -1165,6 +1165,39 @@ fn values_without_strict_null_checks() {
         report.items.iter().filter_map(|item| item.code.as_ref()?.integer).collect();
     assert_eq!(codes, [2339; 5]);
     project.close();
+}
+
+#[test]
+fn problems_in_generated_code() {
+    let config = CONFIG
+        .replacen('{', "{\"angularCompilerOptions\": { \"strictTemplates\": true }, ", 1)
+        .replacen("\"strict\":true", "\"strict\":true,\"noUnusedLocals\":true", 1);
+    let card = CARD.replace("transform(value: string, times?: number)", "transform()");
+    for (template, expected) in [
+        ("{{count | shout}}{{ count | shout }}", vec!["2554 count"; 2]),
+        ("{{ | date }}", vec!["2554 | date"]),
+        // Without a use it gets a warning, unless its name says that this is meant.
+        ("@for (user of users; track $index) { <i></i> }", vec!["6133 user"]),
+        ("@for (_ of users; track $index) { @for (_user of users; track $index) { } }", vec![]),
+        ("@for (delete of users; track $index) { <i></i> }", vec![]),
+    ] {
+        let template = format!("/*|*/{template}\n");
+        let project = declared(&template, CLASS, &card, &config);
+        let report: lsproto::RelatedFullDocumentDiagnosticReport =
+            project.typed(Method::TEXT_DOCUMENT_DIAGNOSTIC, "");
+        let found: Vec<String> = report
+            .items
+            .iter()
+            .map(|item| {
+                let code = item.code.as_ref().and_then(|code| code.integer).unwrap_or_default();
+                let line = template.replace("/*|*/", "");
+                let (start, end) = (item.range.start.character, item.range.end.character);
+                format!("{code} {}", &line[start as usize..end as usize])
+            })
+            .collect();
+        assert_eq!(found, expected, "{template}");
+        project.close();
+    }
 }
 
 #[test]

@@ -329,6 +329,37 @@ impl Project {
             .map(|item| item.vs_text_edit.new_text)
     }
 
+    /// The opened document with its inlay hints, each as `‹text›`, with the settings that show all of them.
+    pub fn with_hints(&self) -> String {
+        let hints = r#"{"parameterNames":{"enabled":"all"},"parameterTypes":{"enabled":true},"variableTypes":{"enabled":true},"functionLikeReturnTypes":{"enabled":true}}"#;
+        let settings = format!(r#"{{"settings":{{"typescript":{{"inlayHints":{hints}}}}}}}"#);
+        self.client.send_notification(
+            lsproto::WORKSPACE_DID_CHANGE_CONFIGURATION_INFO,
+            lsproto::DidChangeConfigurationParams::from_json(
+                &tsrs_core::json::unmarshal(&settings).expect("the settings are JSON"),
+            )
+            .expect("the settings are valid"),
+        );
+        let mut text = self.text(&self.path).to_string();
+        let end = position(&text, text.len());
+        let params = format!(
+            r#"{{"textDocument":{{"uri":"{}"}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":{},"character":{}}}}}}}"#,
+            self.uri(),
+            end.line,
+            end.character
+        );
+        let response = self.client.send_raw_request(Method::TEXT_DOCUMENT_INLAY_HINT, &params);
+        let response = lsproto::InlayHintResponse::from_json(&response.result.expect("no result"));
+        let mut hints = response.unwrap().inlay_hints.unwrap_or_default();
+        hints.sort_by_key(|hint| (hint.position.line, hint.position.character));
+        for hint in hints.into_iter().rev() {
+            let parts = hint.label.inlay_hint_label_parts.unwrap_or_default();
+            let label: String = parts.into_iter().map(|part| part.value).collect();
+            text.insert_str(offset(&text, hint.position), &format!("‹{label}›"));
+        }
+        text
+    }
+
     /// Runs the command and returns the files with the edits that it makes.
     pub fn execute(&self, command: &lsproto::Command) -> Vec<(String, String)> {
         let params = lsproto::ExecuteCommandParams {

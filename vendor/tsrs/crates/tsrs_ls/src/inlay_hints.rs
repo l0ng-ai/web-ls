@@ -48,12 +48,14 @@ impl LanguageService {
             Feature::InlayHints,
         );
         let mut result = Vec::with_capacity(mapped_ranges.len());
-        result.extend(mapped_ranges.iter().flat_map(|mapped| {
-            let projection = mapped.script;
+        // A file is visited once for all of its ranges. A node that reaches over several of them, as a call in
+        // a template does, has its hints once.
+        result.extend(mapped_ranges.chunk_by(|a, b| a.script == b.script).flat_map(|mapped| {
+            let projection = mapped[0].script;
             let mut checker = program.get_type_checker_for_file(ctx, projection);
             let mut inlay_hint_state = InlayHintState {
                 ctx,
-                span: mapped.span,
+                spans: mapped.iter().map(|mapped| mapped.span).collect(),
                 preferences: inlay_hint_preferences,
                 quote_preference,
                 file: projection,
@@ -71,7 +73,8 @@ impl LanguageService {
 // inlay_hints.go:60
 struct InlayHintState<'a> {
     ctx: &'a Context,
-    span: TextRange,
+    // In the order of the file, without overlaps.
+    spans: Vec<TextRange>,
     preferences: &'a InlayHintsPreferences,
     quote_preference: QuotePreference,
     file: P<SourceFile>,
@@ -103,7 +106,8 @@ impl InlayHintState<'_> {
             _ => {}
         }
 
-        if !self.span.intersects(node.loc()) {
+        let next = self.spans.partition_point(|span| span.end() < node.pos());
+        if !self.spans.get(next).is_some_and(|span| span.intersects(node.loc())) {
             return false;
         }
 

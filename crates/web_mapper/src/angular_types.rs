@@ -42,7 +42,8 @@ type __VLS_OutputOf<E, K extends string> = E extends { type: abstract new (...ar
 type __VLS_Emits<O, K, D> = [O] extends [never] ? D : K extends keyof HTMLElementEventMap ? any : O;
 type __VLS_Output<C extends string, N extends string, K extends string, D> = __VLS_Or<__VLS_OutputOf<__VLS_Each<__VLS_On<C>>, K>, __VLS_Emits<__VLS_OutputOf<__VLS_Each<__VLS_On<N>>, K>, K, D>>;
 type __VLS_Transform<T> = __VLS_Any<T> extends true ? any : __VLS_InstanceOf<__VLS_Entry<T>> extends { transform: infer F } ? F : any;
-declare function __VLS_accept<T>(value: T): void;
+declare function __VLS_accept<T>({}: T): void;
+declare function __VLS_handler<E>(handler: ($event: E) => void): void;
 type __VLS_Statics<E> = E extends { statics: infer S } ? S : E extends { type: infer S } ? S : any;
 type __VLS_ContextInputs<E> = __VLS_Any<E> extends true ? {} : E extends { context: infer M } ? M : {};
 declare function __VLS_contextGuard<T>(): __VLS_Any<__VLS_Entry<T>> extends true ? (directive: any, context: any) => context is any : __VLS_Entry<T> extends { context: object } ? __VLS_Statics<__VLS_Entry<T>> extends { ngTemplateContextGuard: infer G } ? G : (directive: any, context: any) => context is any : (directive: any, context: any) => context is any;
